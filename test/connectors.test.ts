@@ -733,3 +733,223 @@ test("Attio: a bare LinkedIn path is expanded, and a non-LinkedIn URL is ignored
     assert.equal(m.linkedin, want, `for ${JSON.stringify(raw)}`);
   }
 });
+
+// ─── Salesforce: person checks (clearance contract C5) ─────────────────────
+// Synthetic people and ids only. Precedence: ZoomInfo contact id, then the
+// LinkedIn profile, then the exact email. Every pass confirms in code; a
+// failed or capped query leaves the person unknown, never "none".
+
+const PSF = "https://org.my.salesforce.com";
+const psf = () => new SalesforceConnector("tok", PSF);
+const contactRow = (over: Record<string, unknown> = {}) => ({
+  Id: "003000000000001AAA",
+  Name: "Avery Example",
+  Email: "avery@example.invalid",
+  AccountId: null,
+  OwnerId: "005000000000001AAA",
+  Owner: { Name: "Blake Broker", IsActive: true },
+  DoNotCall: false,
+  HasOptedOutOfEmail: false,
+  IsEmailBounced: false,
+  DOZISF__ZoomInfo_Id__c: null,
+  LinkedIn_Profile__c: null,
+  Owner_s_Full_Name__c: "Blake Broker",
+  Contact_Owner_Active__c: true,
+  Status__c: null,
+  LID__No_longer_at_Company__c: null,
+  LastActivityDate: null,
+  ...over,
+});
+const leadRow = (over: Record<string, unknown> = {}) => ({
+  Id: "00Q000000000001AAA",
+  Name: "Avery Example",
+  Company: "Synthetic Co",
+  Email: "avery@example.invalid",
+  Status: "Open",
+  IsConverted: false,
+  OwnerId: "005000000000002AAA",
+  Owner: { Name: "Casey Broker", IsActive: true },
+  Lead_Owner__c: "Casey Broker",
+  DOZISF__ZoomInfo_Id__c: null,
+  DoNotCall: false,
+  HasOptedOutOfEmail: false,
+  LastActivityDate: null,
+  ...over,
+});
+const invalidField = () =>
+  new Response(JSON.stringify([{ errorCode: "INVALID_FIELD", message: "No such column 'Synthetic__c' on entity 'Contact'" }]), { status: 400 });
+
+test("Salesforce person: an exact email finds the Contact and reports its email opt-out", async () => {
+  mockFetch((url) => (/FROM Contact WHERE Email IN/.test(soqlOf(url)) ? { records: [contactRow({ HasOptedOutOfEmail: true })] } : { records: [] }));
+  const p = await psf().findPerson({ email: "Avery@Example.invalid" });
+
+  const soqls = calls.map((c) => soqlOf(c.url));
+  assert.equal(soqls.length, 2, "one Contact and one Lead query, nothing else");
+  const contact = soqls.find((q) => q.includes("FROM Contact"))!;
+  assert.match(contact, /^SELECT Id, Name, Email, .*DoNotCall, HasOptedOutOfEmail, IsEmailBounced.* FROM Contact WHERE Email IN \('avery@example\.invalid'\) LIMIT \d+$/);
+  assert.match(soqls.find((q) => q.includes("FROM Lead"))!, /FROM Lead WHERE IsConverted = false AND Email IN \('avery@example\.invalid'\) LIMIT \d+$/);
+
+  assert.equal(p.status, "matched");
+  assert.equal(p.matchedBy, "email");
+  assert.deepEqual(p.keys, ["email"]);
+  assert.deepEqual(
+    p.matches.map((m) => [m.recordId, m.object, m.recordType, m.owner, m.ownerActive, m.url]),
+    [["003000000000001AAA", "people", "Contact", "Blake Broker", true, `${PSF}/lightning/r/Contact/003000000000001AAA/view`]],
+  );
+  assert.deepEqual(p.flags, { doNotCall: false, emailOptOut: true, leftCompany: false, bounced: false });
+  assert.equal(p.incomplete, undefined);
+});
+
+test("Salesforce person: the LinkedIn LIKE is only a pre-filter; the exact /in/ slug confirms and a look-alike is rejected", async () => {
+  const lookalike = contactRow({ Id: "003000000000002AAA", Name: "Avery Example II", LinkedIn_Profile__c: "https://www.linkedin.com/in/avery-example-2" });
+  const real = contactRow({ LinkedIn_Profile__c: "linkedin.com/in/Avery-Example/" });
+  mockFetch((url) => (/LinkedIn_Profile__c LIKE/.test(soqlOf(url)) ? { records: [lookalike, real] } : { records: [] }));
+  const p = await psf().findPerson({ linkedin: "https://www.linkedin.com/in/avery-example?trk=public" });
+
+  const soqls = calls.map((c) => soqlOf(c.url));
+  assert.match(soqls[0], /FROM Contact WHERE LinkedIn_Profile__c LIKE '%\/in\/avery-example%' LIMIT \d+$/);
+  assert.ok(soqls[0].includes("LinkedIn_Profile__c, ") || /LinkedIn_Profile__c FROM/.test(soqls[0]), "the profile is selected so the slug can be compared");
+  assert.ok(soqls.every((q) => !q.includes("FROM Lead")), "Lead has no LinkedIn profile field");
+  assert.equal(p.status, "matched");
+  assert.equal(p.matchedBy, "linkedin");
+  assert.deepEqual(p.matches.map((m) => m.recordId), ["003000000000001AAA"]);
+
+  // Only the look-alike comes back: a verified miss, not a match.
+  mockFetch((url) => (/LinkedIn_Profile__c LIKE/.test(soqlOf(url)) ? { records: [lookalike] } : { records: [] }));
+  const miss = await psf().findPerson({ linkedin: "https://www.linkedin.com/in/avery-example" });
+  assert.equal(miss.status, "none");
+  assert.deepEqual(miss.matches, []);
+});
+
+test("Salesforce person: precedence is ZoomInfo contact id, then LinkedIn, then email; ids outside 8 to 12 positive digits are never sent", async () => {
+  mockFetch((url) => {
+    const q = soqlOf(url);
+    if (/FROM Contact WHERE DOZISF__ZoomInfo_Id__c IN \('123456789'\)/.test(q)) return { records: [contactRow({ Id: "003000000000003AAA", DOZISF__ZoomInfo_Id__c: "123456789" })] };
+    if (/LinkedIn_Profile__c LIKE/.test(q)) return { records: [contactRow({ Id: "003000000000002AAA", LinkedIn_Profile__c: "https://www.linkedin.com/in/avery-example" })] };
+    if (/FROM Contact WHERE Email IN/.test(q)) return { records: [contactRow()] };
+    return { records: [] };
+  });
+  const keys = { email: "avery@example.invalid", linkedin: "https://www.linkedin.com/in/avery-example" };
+  const both = await psf().findPerson(keys);
+  assert.equal(both.matchedBy, "linkedin", "LinkedIn outranks email");
+  assert.deepEqual(both.matches.map((m) => m.recordId), ["003000000000002AAA", "003000000000001AAA"]);
+
+  const all = await psf().findPerson({ ...keys, zoominfoId: "123456789" });
+  assert.equal(all.matchedBy, "zoominfo");
+  assert.deepEqual(all.keys, ["zoominfo", "linkedin", "email"]);
+  assert.deepEqual(all.matches.map((m) => m.recordId), ["003000000000003AAA", "003000000000002AAA", "003000000000001AAA"]);
+  assert.ok(calls.some((c) => /FROM Lead WHERE IsConverted = false AND DOZISF__ZoomInfo_Id__c IN \('123456789'\)/.test(soqlOf(c.url))), "open Leads by ZoomInfo id too");
+
+  for (const bad of ["1234567", "0123456789", "1234567890123", "12345678a"]) {
+    mockFetch(() => ({ records: [] }));
+    const p = await psf().findPerson({ zoominfoId: bad });
+    assert.equal(calls.length, 0, bad);
+    assert.deepEqual(p.keys, [], bad);
+  }
+});
+
+test("Salesforce person: an open Lead alone is found by email, its Do Not Call reported; a converted Lead never counts", async () => {
+  mockFetch((url) =>
+    soqlOf(url).includes("FROM Lead")
+      ? {
+          records: [
+            // CSV-shaped booleans read as booleans.
+            leadRow({ DoNotCall: "true", HasOptedOutOfEmail: "false" }),
+            leadRow({ Id: "00Q000000000002AAA", IsConverted: "true" }),
+          ],
+        }
+      : { records: [] },
+  );
+  const p = await psf().findPerson({ email: "avery@example.invalid" });
+  assert.match(calls.map((c) => soqlOf(c.url)).find((q) => q.includes("FROM Lead"))!, /WHERE IsConverted = false AND Email IN/);
+  assert.equal(p.status, "matched");
+  assert.deepEqual(
+    p.matches.map((m) => [m.recordId, m.recordType, m.owner, m.url]),
+    [["00Q000000000001AAA", "Lead", "Casey Broker", `${PSF}/lightning/r/Lead/00Q000000000001AAA/view`]],
+  );
+  // Left-company and bounced live on Contacts: with no Contact they are not known.
+  assert.deepEqual(p.flags, { doNotCall: true, emailOptOut: false });
+});
+
+test("Salesforce person: left-company and bounced flags come off the Contact", async () => {
+  const run = async (over: Record<string, unknown>) => {
+    mockFetch((url) => (/FROM Contact WHERE Email IN/.test(soqlOf(url)) ? { records: [contactRow(over)] } : { records: [] }));
+    return (await psf().findPerson({ email: "avery@example.invalid" })).flags;
+  };
+  assert.deepEqual(await run({ Status__c: "No Longer with Company", IsEmailBounced: true }), { doNotCall: false, emailOptOut: false, leftCompany: true, bounced: true });
+  assert.equal((await run({ LID__No_longer_at_Company__c: "Yes" })).leftCompany, true);
+  assert.equal((await run({ LID__No_longer_at_Company__c: "No" })).leftCompany, false);
+  assert.equal((await run({ IsEmailBounced: "TRUE" })).bounced, true);
+});
+
+test("Salesforce person: a verified miss is 'none'; a failed or capped search is unknown, never 'none'", async () => {
+  mockFetch(() => ({ records: [] }));
+  const miss = await psf().findPerson({ email: "avery@example.invalid", linkedin: "https://www.linkedin.com/in/avery-example" });
+  assert.deepEqual([miss.status, miss.matches.length, miss.incomplete], ["none", 0, undefined]);
+  assert.deepEqual(miss.keys, ["linkedin", "email"]);
+
+  mockFetch((url) => (soqlOf(url).includes("FROM Contact") ? new Response("boom", { status: 500 }) : { records: [] }));
+  const failed = await psf().findPerson({ email: "avery@example.invalid" });
+  assert.deepEqual([failed.status, failed.incomplete], ["unknown", ["failed"]]);
+
+  // The LIKE pre-filter fills its LIMIT with look-alikes: the real one may sit past the cap.
+  mockFetch((url) => {
+    const q = soqlOf(url);
+    if (!/LinkedIn_Profile__c LIKE/.test(q)) return { records: [] };
+    const limit = Number(/LIMIT (\d+)$/.exec(q)![1]);
+    return { records: Array.from({ length: limit }, (_, i) => contactRow({ Id: `0030000000000${String(i).padStart(2, "0")}XAAA`, LinkedIn_Profile__c: `https://www.linkedin.com/in/avery-example-${i}` })) };
+  });
+  const capped = await psf().findPerson({ linkedin: "https://www.linkedin.com/in/avery-example" });
+  assert.deepEqual([capped.status, capped.incomplete], ["unknown", ["capped"]]);
+
+  // Found by one pass while another failed: review, not matched.
+  mockFetch((url) => {
+    const q = soqlOf(url);
+    if (q.includes("FROM Lead")) return new Response("boom", { status: 500 });
+    return /FROM Contact WHERE Email IN/.test(q) ? { records: [contactRow()] } : { records: [] };
+  });
+  const review = await psf().findPerson({ email: "avery@example.invalid" });
+  assert.deepEqual([review.status, review.matches.length, review.incomplete], ["review", 1, ["failed"]]);
+});
+
+test("Salesforce person: an org without the custom fields drops to standard ones for email; a LinkedIn check it cannot run reads unknown", async () => {
+  mockFetch((url) => {
+    const q = soqlOf(url);
+    if (/__c/.test(q)) return invalidField();
+    return /FROM Contact WHERE Email IN/.test(q)
+      ? { records: [{ Id: "003000000000001AAA", Name: "Avery Example", Email: "avery@example.invalid", OwnerId: "005000000000001AAA", Owner: { Name: "Blake Broker", IsActive: true }, DoNotCall: false, HasOptedOutOfEmail: false, IsEmailBounced: false }] }
+      : { records: [] };
+  });
+  const sf = psf();
+  const p = await sf.findPerson({ email: "avery@example.invalid" });
+  assert.equal(p.status, "matched");
+  // Standard flags were read; the left-company fields were not, so that flag is unknown.
+  assert.deepEqual(p.flags, { doNotCall: false, emailOptOut: false, bounced: false });
+
+  const li = await sf.findPerson({ linkedin: "https://www.linkedin.com/in/avery-example" });
+  assert.deepEqual([li.status, li.incomplete], ["unknown", ["failed"]]);
+});
+
+test("Salesforce person: SOQL literals are escaped in the email IN list and the LinkedIn LIKE", async () => {
+  mockFetch(() => ({ records: [] }));
+  await psf().findPerson({ email: "o'avery@example.invalid", linkedin: "https://www.linkedin.com/in/o'avery_100%25" });
+  const soqls = calls.map((c) => soqlOf(c.url));
+  assert.ok(soqls.some((q) => q.includes("Email IN ('o\\'avery@example.invalid')")), soqls.join("\n"));
+  assert.ok(soqls.some((q) => q.includes("LinkedIn_Profile__c LIKE '%/in/o\\'avery\\_100\\%%'")), soqls.join("\n"));
+});
+
+test("Salesforce person: the record owner reads inactive or placeholder from the org's own fields too", async () => {
+  const ownerOf = async (over: Record<string, unknown>) => {
+    mockFetch((url) => (/FROM Contact WHERE Email IN/.test(soqlOf(url)) ? { records: [contactRow(over)] } : { records: [] }));
+    const [m] = (await psf().findPerson({ email: "avery@example.invalid" })).matches;
+    return [m.owner, m.ownerActive];
+  };
+  assert.deepEqual(await ownerOf({ Contact_Owner_Active__c: false }), ["Blake Broker", false]);
+  assert.deepEqual(await ownerOf({ Contact_Owner_Active__c: "false" }), ["Blake Broker", false]);
+  // No Owner relationship in the row: the org's own owner fields fill in.
+  assert.deepEqual(await ownerOf({ Owner: null, Owner_s_Full_Name__c: "Blake Broker" }), ["Blake Broker", true]);
+  assert.deepEqual(await ownerOf({ Owner: null, Owner_s_Full_Name__c: "Blake Broker", Contact_Owner_Active__c: false }), ["Blake Broker", false]);
+  assert.deepEqual(await ownerOf({ Owner: { Name: "Unassigned Example", IsActive: true }, Owner_s_Full_Name__c: "Unassigned Example" }), ["Unassigned Example", false]);
+  assert.deepEqual(await ownerOf({ OwnerId: "00G000000000001AAA", Owner: { Name: "Synthetic Queue" } }), ["Synthetic Queue", false]);
+});
+

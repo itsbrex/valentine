@@ -6,6 +6,11 @@
 //     with Amount / CloseDate / Owner when the user can see them
 //   - ActivityHistory (the Task/Event behind "last touched") and OpenActivities
 //     (what is already scheduled — soonest first) for deep links
+//   - findPerson: Contacts and open Leads by exact ZoomInfo contact id,
+//     LinkedIn profile or email (clearance contract C5), with Do Not Call,
+//     email opt-out, left-company and bounced flags. Probes the org's custom
+//     fields like the tiers below; a query no tier can run, or one that fills
+//     its LIMIT, leaves the person unknown, never "none".
 // Anything custom or missing is skipped gracefully — never assumed. The one
 // exception is a PROBE: opportunity queries try the CRE deal-shape fields the
 // sf-ownership-desk uses (Size__c, Size_Type__c, Term_Months__c, Lease_Type__c)
@@ -30,8 +35,8 @@
 
 import { exec } from "node:child_process";
 import { promisify } from "node:util";
-import type { CRMConnector, CRMMatch, CRMContext, SearchQuery, Activity, ListMembership, RecordLink, WebUrls, CreatePrefill } from "./types.js";
-import { bestTie, hostTie } from "./match.js";
+import type { CRMConnector, CRMMatch, CRMContext, SearchQuery, Activity, ListMembership, RecordLink, WebUrls, CreatePrefill, PersonQuery, PersonLookup, PersonKey, PersonFlags } from "./types.js";
+import { bestTie, hostTie, placeholderOwner } from "./match.js";
 
 const run = promisify(exec);
 const API = "/services/data/v59.0";
@@ -239,13 +244,138 @@ export class SalesforceConnector implements CRMConnector {
     if (!name) return {};
     // Orgs park unowned records on a placeholder user ("Unassigned Atlanta",
     // "Integration User"…) — surface that as an owner gap, not an owner.
-    const placeholder = /\bunassigned\b|\bintegration user\b|\bapi user\b/i.test(name);
+    const placeholder = placeholderOwner(name);
     const active = r.Owner?.IsActive === false || placeholder ? false : r.Owner?.IsActive === true ? true : undefined;
     return {
       owner: name,
       ...(r.OwnerId ? { ownerId: r.OwnerId, ownerUrl: this.recordUrl("User", r.OwnerId) } : {}),
       ...(active === undefined ? {} : { ownerActive: active }),
     };
+  }
+
+  /** Contacts and open Leads behind one person, by exact key only (contract
+   *  C5). Precedence: ZoomInfo contact id, then LinkedIn profile, then email.
+   *  Every pass confirms in code: the id or address must be equal, and the
+   *  LinkedIn `LIKE` is only a pre-filter that the normalized `/in/<slug>`
+   *  must then equal. Leads only while `IsConverted = false`. A failed or
+   *  capped query makes a miss "unknown" (and a hit "review"), never "none". */
+  async findPerson(q: PersonQuery): Promise<PersonLookup> {
+    const email = personEmail(q.email);
+    const slug = linkedinSlug(q.linkedin);
+    const zi = q.zoominfoId?.trim();
+    const ziId = zi && ZI_CONTACT_ID.test(zi) ? zi : undefined;
+    const keys: PersonKey[] = [];
+    if (ziId) keys.push("zoominfo");
+    if (slug) keys.push("linkedin");
+    if (email) keys.push("email");
+
+    const incomplete = new Set<"capped" | "failed">();
+    type Hit = { sobject: "Contact" | "Lead"; r: any };
+    const pass = async (sobject: Hit["sobject"], where: string, need: string, keep: (r: any) => boolean): Promise<Hit[]> => {
+      try {
+        const rows = await this.personRows(sobject, sobject === "Lead" ? `IsConverted = false AND ${where}` : where, need);
+        if (rows.length >= PERSON_LIMIT) incomplete.add("capped");
+        // A converted Lead never counts, even if one slips past the filter.
+        return rows.filter((r) => keep(r) && (sobject !== "Lead" || bool(r.IsConverted) !== true)).map((r) => ({ sobject, r }));
+      } catch (e) {
+        if (e instanceof SalesforceAuthError) throw e;
+        incomplete.add("failed");
+        return [];
+      }
+    };
+    const none = Promise.resolve([] as Hit[]);
+    const ZI = "DOZISF__ZoomInfo_Id__c";
+    const sameZi = (r: any) => String(r[ZI] ?? "").trim() === ziId;
+    const sameEmail = (r: any) => String(r.Email ?? "").trim().toLowerCase() === email;
+    const [ziContacts, ziLeads, byProfile, emailContacts, emailLeads] = await Promise.all([
+      ziId ? pass("Contact", `${ZI} IN (${literal(ziId)})`, ZI, sameZi) : none,
+      ziId ? pass("Lead", `${ZI} IN (${literal(ziId)})`, ZI, sameZi) : none,
+      // Lead has no LinkedIn profile field: Contacts only.
+      slug ? pass("Contact", linkedinWhere(slug), "LinkedIn_Profile__c", (r) => sameSlug(linkedinSlug(r.LinkedIn_Profile__c), slug)) : none,
+      email ? pass("Contact", `Email IN (${literal(email)})`, "Email", sameEmail) : none,
+      email ? pass("Lead", `Email IN (${literal(email)})`, "Email", sameEmail) : none,
+    ]);
+    const byZi = [...ziContacts, ...ziLeads];
+    const byEmail = [...emailContacts, ...emailLeads];
+    const matchedBy: PersonKey | undefined = byZi.length ? "zoominfo" : byProfile.length ? "linkedin" : byEmail.length ? "email" : undefined;
+    // Every pass confirms identity exactly, so a duplicate a lower pass found still counts.
+    const seen = new Set<string>();
+    const hits = [...byZi, ...byProfile, ...byEmail].filter(({ r }) => {
+      const id = String(r.Id ?? "").slice(0, 15);
+      if (!id || seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    });
+    const rows = hits.map((h) => h.r);
+    const contacts = hits.filter((h) => h.sobject === "Contact").map((h) => h.r);
+    const flags: PersonFlags = {};
+    const flag = (k: keyof PersonFlags, v: boolean | undefined) => {
+      if (v !== undefined) flags[k] = v;
+    };
+    flag("doNotCall", anyOf(rows, (r) => bool(r.DoNotCall)));
+    flag("emailOptOut", anyOf(rows, (r) => bool(r.HasOptedOutOfEmail)));
+    flag("leftCompany", anyOf(contacts, leftCompany));
+    flag("bounced", anyOf(contacts, (r) => bool(r.IsEmailBounced)));
+    const status: PersonLookup["status"] = hits.length ? (incomplete.size ? "review" : "matched") : incomplete.size ? "unknown" : "none";
+    return {
+      status,
+      keys,
+      ...(matchedBy ? { matchedBy } : {}),
+      matches: hits.map(({ sobject, r }) => this.personMatch(sobject, r)),
+      flags,
+      ...(incomplete.size ? { incomplete: [...incomplete] } : {}),
+    };
+  }
+
+  /** Which Contact / Lead field set this org/user can see: probed like the
+   *  account tiers, remembered once a tier works. Unlike accounts(), a query
+   *  no tier can run THROWS, so the caller reads the person as unknown. `need`
+   *  is the field the caller confirms on, selected at every tier. */
+  private personTier: Record<"Contact" | "Lead", number> = { Contact: 0, Lead: 0 };
+
+  private async personRows(sobject: "Contact" | "Lead", where: string, need: string): Promise<any[]> {
+    const tiers = sobject === "Contact" ? CONTACT_TIERS : LEAD_TIERS;
+    for (let t = this.personTier[sobject]; ; t++) {
+      const fields = [...new Set([...tiers[t], need])].join(", ");
+      try {
+        const rows = await this.soql(`SELECT ${fields} FROM ${sobject} WHERE ${where} LIMIT ${PERSON_LIMIT}`);
+        this.personTier[sobject] = t;
+        return rows;
+      } catch (e) {
+        if (e instanceof SalesforceAuthError || t >= tiers.length - 1) throw e;
+        if (!/INVALID_FIELD|No such column|FIELD_INTEGRITY/i.test(String((e as Error)?.message))) throw e;
+      }
+    }
+  }
+
+  private personMatch(sobject: "Contact" | "Lead", r: any): CRMMatch {
+    return {
+      recordId: r.Id,
+      object: "people",
+      recordType: sobject,
+      ...(r.Name ? { name: r.Name } : {}),
+      ...(r.Email ? { domain: String(r.Email).split("@")[1]?.toLowerCase() } : {}),
+      ...this.personOwner(r),
+      ...(r.LastActivityDate ? { lastInteraction: `activity · ${r.LastActivityDate}` } : {}),
+      url: this.recordUrl(sobject, r.Id),
+      ...(sobject === "Contact" && r.AccountId
+        ? { parent: { id: r.AccountId, label: r.Account?.Name ?? "Account", url: this.recordUrl("Account", r.AccountId)! } }
+        : {}),
+      views: { activity: this.relatedUrl(sobject, r.Id, "ActivityHistories") },
+    };
+  }
+
+  /** The owner as `ownerOf` reads it, with the org's own owner fields
+   *  (Owner_s_Full_Name__c, Contact_Owner_Active__c, Lead_Owner__c) filling in
+   *  for the relationship and an explicit "inactive" from either side
+   *  winning. A queue (00G) is never a broker. */
+  private personOwner(r: any): Pick<CRMMatch, "owner" | "ownerId" | "ownerUrl" | "ownerActive"> {
+    const name = r.Owner?.Name || r.Owner_s_Full_Name__c || r.Lead_Owner__c || undefined;
+    const said = [bool(r.Owner?.IsActive), bool(r.Contact_Owner_Active__c)];
+    const queue = /^00G/.test(String(r.OwnerId ?? ""));
+    const active = queue || said.includes(false) ? false : said.includes(true) ? true : undefined;
+    const out = this.ownerOf({ OwnerId: queue ? undefined : r.OwnerId, Owner: { Name: name, IsActive: active } });
+    return queue && out.owner ? { ...out, ownerId: r.OwnerId } : out;
   }
 
   /** Lightning deep link; my.salesforce.com hosts serve Lightning directly. */
@@ -524,6 +654,78 @@ function domainRelated(matches: CRMMatch[], domain: string, capped = false): CRM
   return matches.length === 1 || capped ? matches.map((m) => ({ ...m, matchedBy: "loose" as const })) : [];
 }
 
+// Person lookup field sets (contract C5; see findPerson).
+/** Rows per person query. One person filling it means the LinkedIn pre-filter
+ *  matched too many look-alikes: the search reads as capped, never a miss. */
+const PERSON_LIMIT = 50;
+/** ZoomInfo contact ids: 8 to 12 digits, no leading zero. */
+const ZI_CONTACT_ID = /^[1-9]\d{7,11}$/;
+const CONTACT_BARE = ["Id", "Name", "Email", "AccountId", "Account.Name", "OwnerId", "Owner.Name", "Owner.IsActive", "LastActivityDate"];
+const CONTACT_STANDARD = [...CONTACT_BARE, "DoNotCall", "HasOptedOutOfEmail", "IsEmailBounced"];
+/** The org's own Contact fields (ZoomInfo, LinkedIn Sales Navigator, owner
+ *  mirrors). Dropped wholesale when any is missing; then the passes that
+ *  search on them fail and read unknown. */
+const CONTACT_CUSTOM = ["DOZISF__ZoomInfo_Id__c", "LinkedIn_Profile__c", "Owner_s_Full_Name__c", "Contact_Owner_Active__c", "Status__c", "LID__No_longer_at_Company__c"];
+const CONTACT_TIERS = [[...CONTACT_STANDARD, ...CONTACT_CUSTOM], CONTACT_STANDARD, CONTACT_BARE];
+const LEAD_BARE = ["Id", "Name", "Company", "Email", "Status", "IsConverted", "OwnerId", "Owner.Name", "Owner.IsActive", "LastActivityDate"];
+const LEAD_STANDARD = [...LEAD_BARE, "DoNotCall", "HasOptedOutOfEmail"];
+const LEAD_TIERS = [[...LEAD_STANDARD, "DOZISF__ZoomInfo_Id__c", "Lead_Owner__c"], LEAD_STANDARD, LEAD_BARE];
+
+/** A lower-cased address worth an exact lookup, or undefined. */
+function personEmail(v?: string): string | undefined {
+  const e = v?.trim().toLowerCase();
+  return e && e.length <= 320 && /^[^@\s\\]+@[^@\s'\\]+\.[^@\s'\\]+$/.test(e) ? e : undefined;
+}
+
+/** The lower-cased `/in/<slug>` of a LinkedIn profile URL, else undefined. */
+function linkedinSlug(v?: string | null): string | undefined {
+  const text = String(v ?? "").trim().toLowerCase().replace(/^[a-z]+:\/\//, "");
+  const slug = /^(?:[a-z]{2,3}\.)?linkedin\.com\/in\/([^/?#\s]+)/.exec(text)?.[1];
+  return slug && slug.length <= 100 ? slug : undefined;
+}
+
+function decodeSlug(slug: string): string {
+  try {
+    return decodeURIComponent(slug);
+  } catch {
+    return slug;
+  }
+}
+
+/** The exact compare that confirms a profile: equal slugs, percent-encoded or not. */
+const sameSlug = (a: string | undefined, b: string): boolean => a !== undefined && decodeSlug(a) === decodeSlug(b);
+
+/** The pre-filter only. A percent-encoded slug is also tried decoded, since
+ *  the org may store either form; sameSlug still decides. */
+function linkedinWhere(slug: string): string {
+  const likes = [...new Set([slug, decodeSlug(slug)])].map((s) => `LinkedIn_Profile__c LIKE '%/in/${likeEscape(s)}%'`);
+  return likes.length > 1 ? `(${likes.join(" OR ")})` : likes[0];
+}
+
+/** true / false, or the CSV-shaped "true" / "false"; anything else is unknown. */
+function bool(v: unknown): boolean | undefined {
+  if (v === true || v === false) return v;
+  if (typeof v === "string" && /^(true|false)$/i.test(v.trim())) return v.trim().toLowerCase() === "true";
+  return undefined;
+}
+
+/** Any row carrying the flag → true; every row read and none → false; else unknown. */
+function anyOf(rows: any[], read: (r: any) => boolean | undefined): boolean | undefined {
+  if (!rows.length) return undefined;
+  const vals = rows.map(read);
+  if (vals.includes(true)) return true;
+  return vals.every((v) => v === false) ? false : undefined;
+}
+
+/** "No Longer with Company" (Status__c) or the LinkedIn Sales Navigator flag;
+ *  unknown when neither field was selected. */
+function leftCompany(r: any): boolean | undefined {
+  if (r.Status__c === undefined && r.LID__No_longer_at_Company__c === undefined) return undefined;
+  const lid = r.LID__No_longer_at_Company__c;
+  const flagged = lid === true || (typeof lid === "string" && lid.trim() !== "" && !/^(no|false)$/i.test(lid.trim()));
+  return flagged || /no longer with company/i.test(String(r.Status__c ?? ""));
+}
+
 // --- opportunity field sets (see the probe note at the top) ---
 const OPP_STANDARD = "Id, Name, StageName, IsClosed, Amount, CloseDate, Probability, Type, Owner.Name";
 /** CRE deal-shape fields from the sf-ownership-desk org. Dropped wholesale when absent. */
@@ -542,6 +744,10 @@ function dealDetail(o: any): string | undefined {
 
 // --- value extractors ---
 const soqlEscape = (s: string) => s.replace(/(['\\])/g, "\\$1");
+/** A quoted SOQL string literal. */
+const literal = (s: string) => `'${soqlEscape(s)}'`;
+/** Inside a LIKE pattern the wildcards are escaped too. */
+const likeEscape = (s: string) => s.replace(/[\\'%_]/g, (c) => `\\${c}`);
 const join = (a?: string, b?: string) => [a, b].filter(Boolean).join(": ");
 function hostname(url?: string): string | undefined {
   if (!url) return undefined;

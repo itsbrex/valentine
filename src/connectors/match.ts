@@ -20,3 +20,9 @@ export function bestTie(hosts: (string | undefined)[], domain: string): HostTie 
   const ties = hosts.map((h) => hostTie(h, domain));
   return ties.includes("domain") ? "domain" : ties.includes("subdomain") ? "subdomain" : undefined;
 }
+
+/** Orgs park unowned records on a placeholder user ("Unassigned Atlanta",
+ *  "Integration User"…): an owner gap, never a broker who holds the record. */
+export function placeholderOwner(name: string | undefined): boolean {
+  return /\bunassigned\b|\bintegration user\b|\bapi user\b/i.test(name ?? "");
+}

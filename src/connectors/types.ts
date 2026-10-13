@@ -151,6 +151,50 @@ export interface WebUrls {
   create?(kind: "company" | "lead" | "call" | "task" | "meeting", prefill: CreatePrefill & { recordId?: string; subject?: string }): string | undefined;
 }
 
+/** The exact keys a person lookup confirms on (clearance contract C5),
+ *  strongest first. A name is never one of them. */
+export type PersonKey = "zoominfo" | "linkedin" | "email";
+
+export interface PersonQuery {
+  /** Exact address, compared case-insensitively. */
+  email?: string;
+  /** A LinkedIn profile URL: only its `/in/<slug>` counts. */
+  linkedin?: string;
+  /** ZoomInfo contact id: 8 to 12 digits, no leading zero. */
+  zoominfoId?: string;
+}
+
+/** Outreach flags on the records a person lookup found. true: a record
+ *  carries it. false: every record was read and none does. Absent: the field
+ *  could not be read (or does not apply), so the flag is unknown, never "no". */
+export interface PersonFlags {
+  doNotCall?: boolean;
+  emailOptOut?: boolean;
+  /** Marked as no longer with the company (Contacts). */
+  leftCompany?: boolean;
+  /** The email address bounced (Contacts). */
+  bounced?: boolean;
+}
+
+/** What an exact person lookup found. */
+export interface PersonLookup {
+  /** "matched": records confirmed by an exact key. "none": a complete search
+   *  found nothing. "unknown": a query failed or was capped and nothing was
+   *  found, so the miss proves nothing. "review": found, but a query was
+   *  incomplete, so there may be more. */
+  status: "matched" | "review" | "none" | "unknown";
+  /** The keys that were searched. */
+  keys: PersonKey[];
+  /** The strongest key that confirmed a record. */
+  matchedBy?: PersonKey;
+  /** The confirmed records (Salesforce: Contacts and open Leads), as people
+   *  matches carrying their owner. Strongest key first. */
+  matches: CRMMatch[];
+  flags: PersonFlags;
+  /** Why a miss proves nothing: a query filled its LIMIT, or failed. */
+  incomplete?: ("capped" | "failed")[];
+}
+
 export interface CRMConnector {
   /** Display name, e.g. "Attio". */
   readonly name: string;
@@ -160,6 +204,9 @@ export interface CRMConnector {
   search(query: SearchQuery): Promise<CRMMatch[]>;
   /** Pull notes, list memberships, and linked people for a record. */
   getContext(object: "companies" | "people", recordId: string): Promise<CRMContext>;
+  /** Exact person lookup by ZoomInfo contact id, LinkedIn profile or email,
+   *  for CRMs that hold those keys. Optional; read-only like the rest. */
+  findPerson?(query: PersonQuery): Promise<PersonLookup>;
   /** Links into the web app. Optional; pure. */
   readonly webUrls?: WebUrls;
 }
@@ -255,4 +302,31 @@ export interface BriefFacts {
   actions?: RecordLink[];
   /** The CRM's search page for the target, when it has one. */
   searchUrl?: string;
+  /** The exact person lookup, when the target carried an email or a LinkedIn
+   *  profile and the CRM can look one up. */
+  person?: PersonFacts;
+}
+
+/** One record an exact person lookup found, with its owner. */
+export interface PersonRecord {
+  id: string;
+  name?: string;
+  url?: string;
+  /** "Contact" | "Lead". */
+  recordType?: string;
+  owner?: string;
+  ownerUrl?: string;
+  /** False when the owner is deactivated, a placeholder or a queue. */
+  ownerActive?: boolean;
+}
+
+/** The person lookup as the surfaces show it: how it matched, the records and
+ *  their owners, and the outreach flags (Do Not Call, email opt-out, left the
+ *  company, bounced). */
+export interface PersonFacts extends PersonFlags {
+  status: PersonLookup["status"];
+  keys: PersonKey[];
+  matchedBy?: PersonKey;
+  records: PersonRecord[];
+  incomplete?: ("capped" | "failed")[];
 }
