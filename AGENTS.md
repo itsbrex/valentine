@@ -121,7 +121,19 @@ is set — it errors out with instructions instead.
     "actions": [                   // read-only "act" links: prefilled new-record FORMS in the CRM
       { "label": "Log call", "url": "https://…/lightning/o/Task/new?defaultFieldValues=WhoId=003…,Subject=Call%20Jane" }
     ],
-    "searchUrl": "https://app.attio.com/<ws>/companies"
+    "searchUrl": "https://app.attio.com/<ws>/companies",
+    "person": {                    // Salesforce only, when the target is an email or a LinkedIn /in/ page:
+                                   // Contacts and open Leads by exact ZoomInfo contact id, LinkedIn
+                                   // profile or email (a name never confirms a person)
+      "status": "matched",         // "matched" | "none" (verified miss) | "unknown" (capped or failed,
+                                   //   so a miss proves nothing) | "review" (found, but incomplete)
+      "keys": ["email"],           // what was searched: "zoominfo" | "linkedin" | "email"
+      "matchedBy": "email",        // the strongest key that confirmed a record
+      "records": [{ "id": "003…", "name": "Jane Founder", "recordType": "Contact", "url": "…",
+                    "owner": "Sarah Lee", "ownerUrl": "…", "ownerActive": true }],
+      "doNotCall": false, "emailOptOut": true, "leftCompany": false, "bounced": false
+                                   // a flag is omitted when its field could not be read: unknown, not "no"
+    }
   },
   "elapsedMs": 3200
 }
@@ -141,6 +153,14 @@ that did know the company, and a source that could not be read is
 
 Exit codes (use these to branch without parsing): `0` clean · `10` prior
 contact · `20` ambiguous · `1` error.
+
+Person rule (Salesforce): a Contact or open Lead confirmed by exact email,
+LinkedIn profile or ZoomInfo contact id and owned by an active, named broker is
+`prior_contact` (exit 10) naming that owner, even when no Account matched. An
+inactive owner, a placeholder ("Unassigned …", blank, a queue or integration
+user), or a person lookup that was capped or failed reads `ambiguous` (exit 20),
+never `clean`. Valentine has no notion of the broker running it, so a record you
+own yourself reads as prior contact too.
 
 ## Native tool use (MCP)
 

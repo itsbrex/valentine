@@ -6,8 +6,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { parseTarget, rankMatches, hasSignal, gather } from "../src/gather.js";
-import { judge, templateSummary, templateNextStep, brief, parseJsonLoose, acceptSummary, structured, staleness, cleanName, money, listLine } from "../src/brief.js";
-import type { CRMConnector, CRMMatch, CRMContext } from "../src/connectors/types.js";
+import { judge, templateSummary, templateNextStep, brief, parseJsonLoose, acceptSummary, structured, staleness, cleanName, money, listLine, personLine } from "../src/brief.js";
+import { exitCodeFor, renderVerdict } from "../src/output.js";
+import type { CRMConnector, CRMMatch, CRMContext, PersonLookup, PersonQuery } from "../src/connectors/types.js";
 import type { ModelClient } from "../src/models.js";
 
 const match = (over: Partial<CRMMatch> = {}): CRMMatch => ({
@@ -431,4 +432,164 @@ test("links: the LinkedIn entry is the company's real page when the CRM has one,
   const person = judge(ev({ object: "people" as any, name: "Jane Doe", linkedin: "https://linkedin.com/in/jane-doe" }) as any, "Attio");
   assert.match(person.facts.links.find((l) => l.label === "LinkedIn")!.url, /\/search\/results\/companies\//);
   assert.equal(person.facts.linkedin, "https://linkedin.com/in/jane-doe");
+});
+
+// ─── person checks (clearance contract C5) and the 2026-10-13 ownership rule ───
+// Synthetic people and ids only.
+
+const looked = (over: Partial<PersonLookup> = {}): PersonLookup => ({ status: "none", keys: ["email"], matches: [], flags: {}, ...over });
+const personMatch = (over: Partial<CRMMatch> = {}): CRMMatch => ({
+  recordId: "003000000000001AAA",
+  object: "people",
+  recordType: "Contact",
+  name: "Avery Example",
+  domain: "example.invalid",
+  owner: "Blake Broker",
+  ownerActive: true,
+  url: "https://sf.invalid/Contact/003000000000001AAA",
+  ...over,
+});
+const found = (over: Partial<CRMMatch> = {}, extra: Partial<PersonLookup> = {}): PersonLookup =>
+  looked({ status: "matched", matchedBy: "email", matches: [personMatch(over)], ...extra });
+
+function personCrm(lookup: PersonLookup, matches: CRMMatch[] = [], ctx?: CRMContext) {
+  const base = fakeCrm(matches, ctx);
+  const asked: PersonQuery[] = [];
+  base.crm.findPerson = async (q) => (asked.push(q), lookup);
+  return { ...base, asked };
+}
+
+test("parseTarget: an email keeps the exact address beside its domain", () => {
+  assert.deepEqual(parseTarget("Avery@Example.invalid"), { kind: "domain", value: "example.invalid", raw: "Avery@Example.invalid", email: "avery@example.invalid" });
+  assert.equal(parseTarget("mailto:avery@example.invalid").email, "avery@example.invalid");
+  assert.equal(parseTarget("example.invalid").email, undefined);
+  assert.equal(parseTarget("https://user@example.invalid/path").email, undefined);
+});
+
+test("gather: an email drives the exact person lookup and still the company domain check", async () => {
+  const { crm, calls, asked } = personCrm(looked());
+  const ev = await gather(crm, "Avery@Example.invalid");
+  assert.deepEqual(asked, [{ email: "avery@example.invalid" }]);
+  assert.deepEqual(calls, [{ object: "companies", domain: "example.invalid" }, { object: "people", domain: "example.invalid" }]);
+  assert.equal(ev.person?.status, "none");
+
+  // A LinkedIn person page looks the profile up; a company page and a bare domain do not.
+  const li = personCrm(looked({ keys: ["linkedin"] }));
+  await gather(li.crm, "https://www.linkedin.com/in/avery-example");
+  assert.deepEqual(li.asked, [{ linkedin: "https://www.linkedin.com/in/avery-example" }]);
+  const co = personCrm(looked());
+  await gather(co.crm, "https://www.linkedin.com/company/synthetic-co");
+  const dom = personCrm(looked());
+  await gather(dom.crm, "example.invalid");
+  assert.deepEqual([co.asked, dom.asked], [[], []]);
+
+  // A personal-mail address: the exact lookup replaces the meaningless gmail.com people sweep.
+  const free = personCrm(looked());
+  await gather(free.crm, "avery@gmail.com");
+  assert.deepEqual(free.calls, []);
+  assert.deepEqual(free.asked, [{ email: "avery@gmail.com" }]);
+});
+
+test("judge: another active broker's Contact, confirmed by email, is prior contact naming them, with no Account", async () => {
+  const { crm } = personCrm(found({}, { flags: { doNotCall: true, emailOptOut: true } }));
+  const j = judge(await gather(crm, "avery@example.invalid"), "Salesforce");
+  assert.equal(j.verdict, "prior_contact");
+  assert.equal(exitCodeFor({ verdict: j.verdict, summary: "", citations: [] }), 10);
+  assert.equal(j.owner, "Blake Broker");
+  assert.deepEqual(j.citations, ["003000000000001AAA"]);
+  assert.equal(j.facts.matchName, "Avery Example");
+  assert.equal(j.facts.matchObject, "people");
+  assert.deepEqual(j.facts.person, {
+    status: "matched",
+    keys: ["email"],
+    matchedBy: "email",
+    records: [{ id: "003000000000001AAA", name: "Avery Example", url: "https://sf.invalid/Contact/003000000000001AAA", recordType: "Contact", owner: "Blake Broker", ownerActive: true }],
+    doNotCall: true,
+    emailOptOut: true,
+  });
+  assert.equal(templateSummary(j, "avery@example.invalid"), "Avery Example: Blake Broker owns the Contact (matched by email) · Do Not Call · opted out of email.");
+  assert.equal(templateNextStep(j, "Salesforce"), "Do not call Avery Example (Do Not Call in Salesforce); check with Blake Broker before any outreach.");
+});
+
+test("judge: an inactive, placeholder or missing person owner reads ambiguous, never clean", async () => {
+  const cases: [Partial<CRMMatch>, string][] = [
+    [{ ownerActive: false }, "Avery Example is a Contact matched by email, owned by Blake Broker, who is inactive. Confirm who holds the relationship before the call."],
+    [{ owner: "Unassigned Example", ownerActive: false }, "Avery Example is a Contact matched by email, owned by Unassigned Example, a placeholder owner. Confirm who holds the relationship before the call."],
+    [{ owner: undefined, ownerActive: undefined }, "Avery Example is a Contact matched by email, with no owner on record. Confirm who holds the relationship before the call."],
+  ];
+  for (const [over, line] of cases) {
+    const j = judge(await gather(personCrm(found(over)).crm, "avery@example.invalid"), "Salesforce");
+    assert.equal(j.verdict, "ambiguous", JSON.stringify(over));
+    assert.equal(templateSummary(j, "avery@example.invalid"), line);
+    assert.equal(templateNextStep(j, "Salesforce"), "Open Avery Example in Salesforce and ask who holds the relationship before reaching out.");
+  }
+  // Several records: one active broker is enough for prior contact, and it is the one named.
+  const two = looked({ status: "matched", matchedBy: "email", matches: [personMatch({ ownerActive: false }), personMatch({ recordId: "00Q000000000001AAA", recordType: "Lead", owner: "Casey Broker" })] });
+  const j = judge(await gather(personCrm(two).crm, "avery@example.invalid"), "Salesforce");
+  assert.deepEqual([j.verdict, j.owner, j.citations], ["prior_contact", "Casey Broker", ["00Q000000000001AAA"]]);
+});
+
+test("judge: a failed or capped person lookup is ambiguous, never clean; a verified miss is clean", async () => {
+  const capped = judge(await gather(personCrm(looked({ status: "unknown", incomplete: ["capped"] })).crm, "avery@example.invalid"), "Salesforce");
+  assert.equal(capped.verdict, "ambiguous");
+  assert.equal(templateSummary(capped, "avery@example.invalid"), "The email lookup for avery@example.invalid was capped, so a miss proves nothing. Check the CRM before the call.");
+  assert.equal(templateNextStep(capped, "Salesforce"), "Search Salesforce for the person by email before the call: the lookup was capped.");
+  const miss = judge(await gather(personCrm(looked()).crm, "avery@example.invalid"), "Salesforce");
+  assert.equal(miss.verdict, "clean");
+  assert.deepEqual(miss.facts.person, { status: "none", keys: ["email"], records: [] });
+});
+
+test("judge: the person rule governs its own record even when the domain sweep found it too", async () => {
+  const rec = personMatch({ ownerActive: false });
+  const { crm } = personCrm(found({ ownerActive: false }));
+  crm.search = async (q) => (q.object === "people" ? [rec] : []);
+  const j = judge(await gather(crm, "avery@example.invalid"), "Salesforce");
+  assert.equal(j.verdict, "ambiguous");
+});
+
+test("judge: a company the firm knows still decides; the person's facts ride along", async () => {
+  const company = match({ name: "Synthetic Co", domain: "example.invalid", owner: "Drew Owner", lastEmail: "2026-09-16" });
+  const { crm } = personCrm(found({ ownerActive: false }, { flags: { emailOptOut: true } }), [company]);
+  const j = judge(await gather(crm, "avery@example.invalid"), "Salesforce");
+  assert.equal(j.verdict, "prior_contact");
+  assert.equal(j.owner, "Drew Owner");
+  assert.equal(j.facts.matchName, "Synthetic Co");
+  assert.equal(j.facts.person?.emailOptOut, true);
+  assert.equal(templateSummary(j, "avery@example.invalid"), "Synthetic Co: Drew Owner owns the relationship · last email 2026-09-16 · opted out of email (Avery Example).");
+});
+
+test("brief: a person-rule ambiguity skips the model so the caveat survives", async () => {
+  let asked = 0;
+  const model: ModelClient = { ...noModel, structured: async () => (asked++, { summary: "Blake Broker owns Avery Example.", next_step: "Call Blake." }) };
+  for (const lookup of [looked({ status: "unknown", incomplete: ["failed"] }), found({ ownerActive: false })]) {
+    const v = await brief(model, "m", personCrm(lookup).crm, "avery@example.invalid");
+    assert.equal(v.verdict, "ambiguous");
+  }
+  assert.equal(asked, 0);
+});
+
+test("brief: a Do Not Call person keeps the template next step, whatever the model writes", async () => {
+  const model: ModelClient = { ...noModel, structured: async () => ({ summary: "Blake Broker owns Avery Example.", next_step: "Call Avery Example today." }) };
+  const v = await brief(model, "m", personCrm(found({}, { flags: { doNotCall: true } })).crm, "avery@example.invalid");
+  assert.equal(v.summary, "Blake Broker owns Avery Example.");
+  assert.equal(v.nextStep, "Do not call Avery Example (Do Not Call in Fake); check with Blake Broker before any outreach.");
+});
+
+test("personLine: how the person matched, the owner and the flags, or why a miss proves nothing", () => {
+  assert.equal(
+    personLine({ status: "matched", keys: ["email"], matchedBy: "email", records: [{ id: "x", recordType: "Contact", owner: "Blake Broker", ownerActive: true }], doNotCall: false, emailOptOut: true, leftCompany: true, bounced: true }),
+    "Contact by email · owner Blake Broker · opted out of email · left the company · email bounced",
+  );
+  assert.equal(
+    personLine({ status: "review", keys: ["zoominfo", "email"], matchedBy: "zoominfo", records: [{ id: "a", recordType: "Contact", owner: "Unassigned Example", ownerActive: false }, { id: "b", recordType: "Lead", owner: "Blake Broker", ownerActive: false }], doNotCall: true, incomplete: ["failed"] }),
+    "Contact +1 by ZoomInfo contact id · owner Unassigned Example (placeholder), Blake Broker (inactive) · Do Not Call · a search failed, there may be more",
+  );
+  assert.equal(personLine({ status: "none", keys: ["linkedin", "email"], records: [] }), "no Contact or open Lead by LinkedIn profile or email");
+  assert.equal(personLine({ status: "unknown", keys: ["email"], records: [], incomplete: ["failed"] }), "email lookup failed, so a miss proves nothing");
+  assert.equal(personLine(undefined), undefined);
+});
+
+test("renderVerdict: the CLI shows the person line under the facts", async () => {
+  const v = await brief(noModel, "m", personCrm(found({}, { flags: { emailOptOut: true } })).crm, "avery@example.invalid", { noModel: true });
+  assert.match(renderVerdict(v), /Person: Contact by email · owner Blake Broker · opted out of email/);
 });

@@ -3,9 +3,11 @@
 // there is nothing for a model to decide. Doing it in code instead of an agent
 // loop turns 3–10 model round-trips into zero, and it cannot fail the way a
 // small model's tool call can (mis-typed argument, truncated JSON, wrong tool).
-// Names are searched across companies AND people. Still read-only.
+// Names are searched across companies AND people. An email or a LinkedIn
+// profile also drives an exact person lookup when the CRM has one. Still
+// read-only.
 
-import type { CRMConnector, CRMMatch, CRMContext } from "./connectors/types.js";
+import type { CRMConnector, CRMMatch, CRMContext, PersonLookup, PersonQuery, PersonKey } from "./connectors/types.js";
 
 /** Personal-mail domains — a company sweep of gmail.com is meaningless, so a
  *  freemail target only looks for people. Same list the sf-ownership-desk
@@ -27,6 +29,9 @@ export interface Target {
   /** Set when the target was a LinkedIn or Crunchbase page: the name comes
    *  from its slug, and `url` is the page itself (no query or fragment). */
   profile?: { platform: "linkedin" | "crunchbase"; kind: "company" | "person"; url: string };
+  /** Set when the target was an email address: the exact address, lower-cased.
+   *  `value` is still its domain, for the company check. */
+  email?: string;
 }
 
 /** A step in a sweep, for live instrumentation (the lab dashboard, verbose
@@ -34,6 +39,7 @@ export interface Target {
 export type TraceEvent =
   | { type: "search"; crm: string; object: "companies" | "people"; by: "domain" | "name"; term: string; ms: number; matches: number }
   | { type: "context"; crm: string; recordId: string; name?: string; ms: number; notes: number; lists: number; people: number }
+  | { type: "person"; crm: string; keys: PersonKey[]; status: PersonLookup["status"]; matchedBy?: PersonKey; ms: number; matches: number }
   | { type: "rank"; crm: string; top?: string; matches: number }
   | { type: "judge"; crm: string; verdict: "prior_contact" | "clean" | "ambiguous"; owner?: string; lastTouch?: string; status?: string }
   | { type: "model.start"; crm: string; model: string; prompt: string }
@@ -59,9 +65,14 @@ export interface Evidence {
   matches: CRMMatch[];
   /** Context for the top matches, by record id. */
   contexts: Map<string, CRMContext>;
+  /** The exact person lookup, when the target carried an email or a LinkedIn
+   *  profile and the CRM can look one up. */
+  person?: PersonLookup;
 }
 
 const DOMAIN_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
+/** An address worth an exact lookup: no scheme or path in the local part. */
+const EMAIL_RE = /^[^@\s\\/:]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i;
 
 /** A company or person page on a platform whose own domain is never the
  *  target: linkedin.com/company/acme-robotics is Acme Robotics, not LinkedIn. */
@@ -103,11 +114,25 @@ export function parseTarget(raw: string): Target {
   if (profile) return profile;
   let s = raw.trim();
   const at = s.indexOf("@");
-  if (at !== -1 && !/\s/.test(s)) s = s.slice(at + 1);
+  let email: string | undefined;
+  if (at !== -1 && !/\s/.test(s)) {
+    // Keep the address itself for the person lookup; the domain still drives the company check.
+    const addr = s.replace(/^mailto:/i, "").replace(/[?#].*$/, "").toLowerCase();
+    if (EMAIL_RE.test(addr)) email = addr;
+    s = s.slice(at + 1);
+  }
   s = s.replace(/^[a-z]+:\/\//i, "").replace(/[/?#].*$/, "");
   s = s.replace(/^www\./i, "").toLowerCase();
-  if (DOMAIN_RE.test(s)) return { kind: "domain", value: s, raw };
+  if (DOMAIN_RE.test(s)) return { kind: "domain", value: s, raw, ...(email ? { email } : {}) };
   return { kind: "name", value: raw.trim(), raw };
+}
+
+/** The exact person keys a target carries: its email address, or a LinkedIn
+ *  profile page. Undefined when there is no person to look up. */
+export function personQuery(t: Target): PersonQuery | undefined {
+  const linkedin = t.profile?.platform === "linkedin" && t.profile.kind === "person" ? t.profile.url : undefined;
+  if (!t.email && !linkedin) return undefined;
+  return { ...(t.email ? { email: t.email } : {}), ...(linkedin ? { linkedin } : {}) };
 }
 
 /** Any read-only signal that someone at the fund touched this record. */
@@ -185,24 +210,44 @@ export async function gather(
     return out;
   };
 
-  let found: CRMMatch[];
-  if (target.kind === "domain") {
-    // A personal-mail domain never identifies a company: people only.
-    found = FREEMAIL.has(target.value) ? [] : await search("companies");
-    // No company record → maybe a contact with that email domain (Salesforce
-    // Contact.Email, Affinity persons). Connectors that can't filter people by
-    // domain return [] without throwing.
-    if (found.length === 0) found = await search("people");
-  } else {
+  const keys = personQuery(target);
+  const exact = keys && crm.findPerson ? keys : undefined;
+  const lookupPerson = async (): Promise<PersonLookup | undefined> => {
+    if (!exact || !crm.findPerson) return undefined;
+    const t0 = Date.now();
+    const out = await crm.findPerson(exact);
+    trace({ type: "person", crm: crm.name, keys: out.keys, status: out.status, matchedBy: out.matchedBy, ms: Date.now() - t0, matches: out.matches.length });
+    return out;
+  };
+
+  const sweep = async (): Promise<CRMMatch[]> => {
+    if (target.kind === "domain") {
+      const freemail = FREEMAIL.has(target.value);
+      // A personal-mail domain never identifies a company: people only.
+      const companies = freemail ? [] : await search("companies");
+      if (companies.length) return companies;
+      // No company record → maybe a contact with that email domain (Salesforce
+      // Contact.Email, Affinity persons). Connectors that can't filter people by
+      // domain return [] without throwing. For a personal-mail address the
+      // exact lookup replaces it: everyone at gmail.com is not this person.
+      return freemail && exact ? [] : await search("people");
+    }
     const [companies, people] = await Promise.all([search("companies"), search("people")]);
-    found = [...companies, ...people];
-  }
+    return [...companies, ...people];
+  };
+
+  // In parallel; Promise.all also keeps a failure in one from going unhandled.
+  const [found, person] = await Promise.all([sweep(), lookupPerson()]);
 
   const matches = rankMatches(dedupe(found), target);
   trace({ type: "rank", crm: crm.name, top: matches[0]?.name ?? matches[0]?.recordId, matches: matches.length });
   const contexts = new Map<string, CRMContext>();
+  // Context for the top matches, and for the person record the lookup found.
+  const tops = matches.slice(0, contextTop);
+  const who = person?.matches[0];
+  if (who && !tops.some((m) => m.recordId === who.recordId)) tops.push(who);
   await Promise.all(
-    matches.slice(0, contextTop).map(async (m) => {
+    tops.map(async (m) => {
       const t0 = Date.now();
       try {
         const ctx = await crm.getContext(m.object, m.recordId);
@@ -213,7 +258,7 @@ export async function gather(
       }
     }),
   );
-  return { target, matches, contexts };
+  return { target, matches, contexts, ...(person ? { person } : {}) };
 }
 
 function dedupe(list: CRMMatch[]): CRMMatch[] {

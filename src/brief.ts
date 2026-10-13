@@ -2,15 +2,20 @@
 // evidence (any real signal → prior_contact — the same rule the system prompt
 // gave the agent), so it never depends on a model getting it right. A signal
 // only on a candidate (a name, subdomain or loose website match) reads
-// ambiguous instead: it may be a different company. The model's
+// ambiguous instead: it may be a different company. A person confirmed by
+// an exact key (email, LinkedIn profile, ZoomInfo contact id) and owned by an
+// active, named broker is prior contact even with no Account; owned by an
+// inactive or placeholder owner, or behind a capped or failed lookup, it reads
+// ambiguous, never clean (decided 2026-10-13). The model's
 // only job is the one-line summary and one suggested next step, produced in a
 // single structured call with a timeout and a template fallback — so a slow or
 // flaky local model can cost you a nicer sentence, never the verdict, and never
 // the meeting heads-up.
 
-import type { CRMConnector, CRMMatch, CRMContext, Verdict, BriefFacts, RecordLink, ListMembership } from "./connectors/types.js";
+import type { CRMConnector, CRMMatch, CRMContext, Verdict, BriefFacts, RecordLink, ListMembership, PersonFacts, PersonFlags, PersonKey, PersonLookup, PersonRecord } from "./connectors/types.js";
 import type { ModelClient } from "./models.js";
 import { gather, hasSignal, candidateTie, type Evidence, type TraceFn, type ModelUsage } from "./gather.js";
+import { placeholderOwner } from "./connectors/match.js";
 
 export interface Judged {
   verdict: Verdict["verdict"];
@@ -19,7 +24,86 @@ export interface Judged {
   status?: string;
   citations: string[];
   facts: BriefFacts;
+  /** Set when the exact person lookup decided the verdict (see personRule). */
+  person?: PersonRule;
 }
+
+// The person rule: clearance contract C5 plus the ownership rule of 2026-10-13.
+
+export type PersonRule = "owned" | "unowned" | "unproven";
+
+const KEY_TEXT: Record<PersonKey, string> = { zoominfo: "ZoomInfo contact id", linkedin: "LinkedIn profile", email: "email" };
+const FLAG_TEXT: [keyof PersonFlags, string][] = [
+  ["doNotCall", "Do Not Call"],
+  ["emailOptOut", "opted out of email"],
+  ["leftCompany", "left the company"],
+  ["bounced", "email bounced"],
+];
+
+/** A person record held by a named, active broker: theirs to coordinate. An
+ *  inactive owner, a placeholder ("Unassigned …", integration user) or no
+ *  owner at all is not. Valentine has no notion of the broker running it, so
+ *  a record you own yourself reads the same as anyone else's. */
+export function brokerOwned(r: { owner?: string; ownerActive?: boolean }): boolean {
+  return !!r.owner?.trim() && !placeholderOwner(r.owner) && r.ownerActive !== false;
+}
+
+/** What the exact person lookup alone says. "owned": a broker holds a
+ *  confirmed record (prior contact). "unowned": confirmed records, none held
+ *  by an active broker (ambiguous). "unproven": the lookup was capped or
+ *  failed and found nothing (ambiguous). Undefined: no lookup, or a verified miss. */
+export function personRule(p?: Pick<PersonFacts, "status" | "records">): PersonRule | undefined {
+  if (!p) return undefined;
+  if (p.records.some(brokerOwned)) return "owned";
+  if (p.records.length) return "unowned";
+  return p.status === "unknown" ? "unproven" : undefined;
+}
+
+function personFacts(p: PersonLookup): PersonFacts {
+  return {
+    status: p.status,
+    keys: p.keys,
+    ...(p.matchedBy ? { matchedBy: p.matchedBy } : {}),
+    records: p.matches.map((m) => ({
+      id: m.recordId,
+      ...(m.name ? { name: m.name } : {}),
+      ...(m.url ? { url: m.url } : {}),
+      ...(m.recordType ? { recordType: m.recordType } : {}),
+      ...(m.owner ? { owner: m.owner } : {}),
+      ...(m.ownerUrl ? { ownerUrl: m.ownerUrl } : {}),
+      ...(m.ownerActive !== undefined ? { ownerActive: m.ownerActive } : {}),
+    })),
+    ...p.flags,
+    ...(p.incomplete?.length ? { incomplete: p.incomplete } : {}),
+  };
+}
+
+const ownerText = (r: PersonRecord): string =>
+  !r.owner ? "unset" : placeholderOwner(r.owner) ? `${r.owner} (placeholder)` : r.ownerActive === false ? `${r.owner} (inactive)` : r.owner;
+const keysText = (p: PersonFacts): string => p.keys.map((k) => KEY_TEXT[k]).join(" or ");
+const missWhy = (p: PersonFacts): string => (p.incomplete?.includes("capped") ? "was capped" : "failed");
+const flagsOf = (p?: PersonFacts): string[] => FLAG_TEXT.filter(([k]) => p?.[k]).map(([, t]) => t);
+
+/** "Contact by email · owner Blake Broker · opted out of email", or why a miss
+ *  proves nothing. The one rendering the CLI, Slack and the model prompt share.
+ *  Worded for Salesforce, the one CRM with an exact person lookup. */
+export function personLine(p?: PersonFacts): string | undefined {
+  if (!p) return undefined;
+  if (!p.records.length)
+    return p.status === "unknown" ? `${keysText(p)} lookup ${missWhy(p)}, so a miss proves nothing` : `no Contact or open Lead by ${keysText(p)}`;
+  const first = p.records[0];
+  const bits = [
+    `${first.recordType ?? "Record"}${p.records.length > 1 ? ` +${p.records.length - 1}` : ""}${p.matchedBy ? ` by ${KEY_TEXT[p.matchedBy]}` : ""}`,
+    `owner ${[...new Set(p.records.map(ownerText))].join(", ")}`,
+    ...flagsOf(p),
+  ];
+  if (p.status === "review") bits.push(`a search ${missWhy(p)}, there may be more`);
+  return bits.join(" · ");
+}
+
+/** The person record a person-rule verdict rests on. */
+const personRecordOf = (j: Judged): PersonRecord | undefined =>
+  j.facts.person?.records.find((r) => r.id === j.citations[0]) ?? j.facts.person?.records[0];
 
 /** Latest of the YYYY-MM-DD-ish dates on a match, labelled by kind. */
 function lastTouchOf(m: CRMMatch): string | undefined {
@@ -128,13 +212,26 @@ function lastTouchUrl(top: CRMMatch, ctx: CRMContext | undefined, lastTouch: str
 export function judge(ev: Evidence, crm: CRMConnector | string): Judged {
   const crmName = typeof crm === "string" ? crm : crm.name;
   const connector = typeof crm === "string" ? undefined : crm;
-  const flagged = ev.matches.filter((m) => hasSignal(m, ev.contexts.get(m.recordId)));
+  const person = ev.person ? personFacts(ev.person) : undefined;
+  const personMatches = ev.person?.matches ?? [];
+  // A record the exact person lookup found is judged by the person rule, even
+  // when a domain or name search turned it up too.
+  const personIds = new Set(personMatches.map((m) => m.recordId));
+  const flagged = ev.matches.filter((m) => !personIds.has(m.recordId) && hasSignal(m, ev.contexts.get(m.recordId)));
   const confirmed = flagged.filter((m) => !candidateTie(m, ev.target));
+  // With no confirmed company-level record, the person decides: a record an
+  // active broker holds is prior contact, and a confirmed record no active
+  // broker holds still outranks a fuzzy candidate.
+  const owned = personMatches.filter(brokerOwned);
+  const personTop = confirmed.length ? undefined : owned[0] ?? personMatches[0];
   // Signals only on candidates: someone touched this company, or a different
   // one with a similar name or website. The verdict rests on that candidate
   // and stays ambiguous until a human confirms it is the same.
-  const candidate = confirmed.length ? undefined : flagged[0];
-  const top = candidate ?? ev.matches[0];
+  const candidate = confirmed.length || personTop ? undefined : flagged[0];
+  const rule = personRule(person);
+  const byPerson = confirmed.length || (rule === "unproven" && candidate) ? undefined : rule;
+  const top =
+    personTop ?? candidate ?? (confirmed[0] && personIds.has(ev.matches[0]?.recordId) ? confirmed[0] : ev.matches[0]);
   const ctx = top ? ev.contexts.get(top.recordId) : undefined;
   const lastTouch = top ? lastTouchOf(top) : undefined;
   const lists = (ctx?.lists ?? []).slice(0, 5);
@@ -173,17 +270,18 @@ export function judge(ev: Evidence, crm: CRMConnector | string): Judged {
     links: linksFor(top, crmName, ev.target),
     ...(actions.length ? { actions } : {}),
     ...(searchUrl ? { searchUrl } : {}),
+    ...(person ? { person } : {}),
   };
   // Drop undefined keys so --json stays tidy and deepEqual tests stay readable.
   for (const k of Object.keys(facts) as (keyof BriefFacts)[]) if (facts[k] === undefined) delete facts[k];
 
   let verdict: Verdict["verdict"];
-  if (confirmed.length > 0) verdict = "prior_contact";
-  else if (candidate) verdict = "ambiguous";
+  if (confirmed.length > 0 || byPerson === "owned") verdict = "prior_contact";
+  else if (candidate || byPerson) verdict = "ambiguous";
   else if (ev.matches.length > 3 && ev.target.kind === "name") verdict = "ambiguous";
   else verdict = "clean";
 
-  const basis = confirmed.length ? confirmed : flagged;
+  const basis = confirmed.length ? confirmed : byPerson === "owned" ? owned : personTop ? personMatches : flagged;
   return {
     verdict,
     owner: top?.owner,
@@ -191,6 +289,7 @@ export function judge(ev: Evidence, crm: CRMConnector | string): Judged {
     status: statusOf(ctx),
     citations: basis.length ? basis.slice(0, 3).map((m) => m.recordId) : top ? [top.recordId] : [],
     facts,
+    ...(byPerson ? { person: byPerson } : {}),
   };
 }
 
@@ -208,13 +307,30 @@ export function templateSummary(j: Judged, target: string): string {
   if (j.verdict === "clean") return `No prior contact on record for ${name}.`;
   if (j.verdict === "ambiguous" && j.facts.matchedBy)
     return `Possible match: ${name}${j.owner ? ` (${j.owner})` : ""} ties to ${target} by ${TIE[j.facts.matchedBy]} only. Confirm it is the same ${sameWhat(j)} before the call.`;
+  const p = j.facts.person;
+  if (j.verdict === "ambiguous" && j.person === "unowned" && p) {
+    const r = personRecordOf(j)!;
+    const who = !r.owner ? "with no owner on record" : placeholderOwner(r.owner) ? `owned by ${r.owner}, a placeholder owner` : `owned by ${r.owner}, who is inactive`;
+    return `${r.name ?? name} is a ${r.recordType ?? "record"}${p.matchedBy ? ` matched by ${KEY_TEXT[p.matchedBy]}` : ""}, ${who}. Confirm who holds the relationship before the call.`;
+  }
+  if (j.verdict === "ambiguous" && j.person === "unproven" && p)
+    return `The ${keysText(p)} lookup for ${target} ${missWhy(p)}, so a miss proves nothing. Check the CRM before the call.`;
   if (j.verdict === "ambiguous")
     return `${j.facts.matches} records match "${target}" — none clearly it. Check the CRM before the call.`;
   const bits: string[] = [];
-  if (j.owner) bits.push(`${j.owner} owns the relationship`);
+  const rec = j.person === "owned" ? personRecordOf(j) : undefined;
+  if (j.owner)
+    bits.push(rec ? `${j.owner} owns the ${rec.recordType ?? "record"}${p?.matchedBy ? ` (matched by ${KEY_TEXT[p.matchedBy]})` : ""}` : `${j.owner} owns the relationship`);
   if (j.lastTouch) bits.push(`last ${j.lastTouch.replace(/^(\S+) \((\w+)\)$/, "$2 $1")}`);
   if (j.status) bits.push(j.status);
   if (j.facts.connectionStrength) bits.push(`${j.facts.connectionStrength.toLowerCase()} connection`);
+  // The person's outreach flags, named when the line is about the company.
+  const flags = flagsOf(p);
+  if (flags.length) {
+    const who = rec ? undefined : p?.records[0]?.name;
+    if (who) bits.push(`${flags.join(", ")} (${who})`);
+    else bits.push(...flags);
+  }
   if (!bits.length && j.facts.people.length) bits.push(`${j.facts.people.length} known contact(s)`);
   return `${name}: ${bits.join(" · ") || "prior contact on record"}.`;
 }
@@ -225,7 +341,15 @@ export function templateNextStep(j: Judged, crmName: string): string {
   if (j.verdict === "clean") return `Clear to reach out — create the record in ${crmName} so the next sweep sees it.`;
   if (j.verdict === "ambiguous" && f.matchedBy)
     return `Open ${f.matchName ?? "the record"} in ${crmName} and confirm it is the same ${sameWhat(j)} before treating it as prior contact.`;
+  const p = f.person;
+  if (j.verdict === "ambiguous" && j.person === "unowned" && p)
+    return `Open ${personRecordOf(j)?.name ?? f.matchName ?? "the record"} in ${crmName} and ask who holds the relationship before reaching out.`;
+  if (j.verdict === "ambiguous" && j.person === "unproven" && p)
+    return `Search ${crmName} for the person by ${keysText(p)} before the call: the lookup ${missWhy(p)}.`;
   if (j.verdict === "ambiguous") return `Open the ${f.matches} matches in ${crmName} and confirm which one is them before the call.`;
+  // Outreach flags from the person lookup. Do Not Call outranks everything.
+  const pname = (j.person === "owned" ? personRecordOf(j)?.name : p?.records[0]?.name) ?? "this person";
+  if (p?.doNotCall) return `Do not call ${pname} (Do Not Call in ${crmName}); check with ${j.owner ?? "the owner"} before any outreach.`;
   if (f.nextActivity?.date) {
     const who = f.nextActivity.owner ?? j.owner;
     return `${who ? `${who} already has` : "There is already"} a ${f.nextActivity.kind} scheduled for ${f.nextActivity.date}${f.nextActivity.subject ? ` (${f.nextActivity.subject})` : ""} — coordinate before reaching out.`;
@@ -234,6 +358,7 @@ export function templateNextStep(j: Judged, crmName: string): string {
     return `Log this touch to ${f.opportunity.list.replace(/^Opportunity: /, "")} so the stage history stays clean.`;
   if (j.owner && f.ownerActive === false) return `${j.owner} is a placeholder owner in ${crmName} — claim the record before reaching out.`;
   if (!j.owner) return `No owner on record in ${crmName} — claim it, then log the touch.`;
+  if (p?.emailOptOut) return `Check with ${j.owner} before reaching out, and do not email ${pname}: they opted out.`;
   const stale = f.stale ?? "";
   if (/y/.test(stale)) return `Cold for ${stale} — confirm ${j.owner} still owns this before reaching out, then log the touch.`;
   return `Check with ${j.owner} before reaching out, then log the touch so the next sweep sees it.`;
@@ -277,6 +402,7 @@ export function briefUserPrompt(j: Judged, target: string, crmName: string): str
   if (f.nextActivity?.date)
     lines.push(`Already scheduled: ${f.nextActivity.kind} on ${f.nextActivity.date}${f.nextActivity.subject ? ` — ${f.nextActivity.subject}` : ""}${f.nextActivity.owner ? ` (${f.nextActivity.owner})` : ""}`);
   if (f.people.length) lines.push(`Their people in the CRM: ${f.people.join(", ")}`);
+  if (f.person?.records.length) lines.push(`Person record: ${personLine(f.person)}`);
   if (f.notes.length) lines.push(`Notes: ${f.notes.map((n) => JSON.stringify(n)).join(" ")}`);
   return lines.join("\n");
 }
@@ -388,6 +514,7 @@ export async function brief(
   else if (j.verdict === "clean") trace({ type: "model.skip", crm: crm.name, reason: "clean verdict — nothing to summarize" });
   // A model line could drop the "possible match" caveat; the template keeps it.
   else if (j.facts.matchedBy) trace({ type: "model.skip", crm: crm.name, reason: "unconfirmed match – template keeps the caveat" });
+  else if (j.verdict === "ambiguous" && j.person) trace({ type: "model.skip", crm: crm.name, reason: "person check needs a look – template keeps the caveat" });
   else {
     const timeoutMs = opts.timeoutMs ?? 25_000;
     const user = briefUserPrompt(j, target, crm.name);
@@ -412,7 +539,8 @@ export async function brief(
       ]);
       const accepted = acceptSummary(out?.summary, j);
       summary = accepted ?? fallback;
-      nextStep = acceptSummary(out?.next_step, j) ?? fallbackStep;
+      // A model step could drop a Do Not Call; the template step never does.
+      nextStep = j.facts.person?.doNotCall ? fallbackStep : acceptSummary(out?.next_step, j) ?? fallbackStep;
       trace({
         type: "model.end", crm: crm.name, model, ms: Date.now() - m0,
         raw: typeof out?.summary === "string" ? out.summary : out === undefined ? undefined : JSON.stringify(out),

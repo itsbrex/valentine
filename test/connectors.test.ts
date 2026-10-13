@@ -11,6 +11,9 @@ import { join } from "node:path";
 import { AttioConnector } from "../src/connectors/attio.js";
 import { AffinityConnector } from "../src/connectors/affinity.js";
 import { SalesforceConnector } from "../src/connectors/salesforce.js";
+import { brief } from "../src/brief.js";
+import { exitCodeFor } from "../src/output.js";
+import type { ModelClient } from "../src/models.js";
 
 type Handler = (url: string, init?: RequestInit) => unknown;
 
@@ -953,3 +956,71 @@ test("Salesforce person: the record owner reads inactive or placeholder from the
   assert.deepEqual(await ownerOf({ OwnerId: "00G000000000001AAA", Owner: { Name: "Synthetic Queue" } }), ["Synthetic Queue", false]);
 });
 
+// ─── the ownership rule, end to end (decided 2026-10-13) ────────────────────
+
+const quiet: ModelClient = { messages: { create: async () => ({ content: [] }) } };
+
+/** Sweep an email target against a mocked org with no Account for its domain.
+ *  `contact` answers every Contact query, as Salesforce would: the domain
+ *  people search sees the same record the exact email lookup does. */
+async function sweepPerson(contact: () => unknown, target = "avery@example.invalid") {
+  mockFetch((url) => {
+    const q = soqlOf(url);
+    if (/FROM Contact WHERE (Email IN|Email LIKE|LinkedIn_Profile__c LIKE|Name LIKE)/.test(q)) return contact();
+    return { records: [] };
+  });
+  return brief(quiet, "m", psf(), target, { noModel: true });
+}
+
+test("rule: another active broker's Contact, confirmed by email, is prior contact (exit 10) naming the owner, with no Account", async () => {
+  const v = await sweepPerson(() => ({ records: [contactRow({ HasOptedOutOfEmail: true })] }));
+  assert.equal(v.verdict, "prior_contact");
+  assert.equal(exitCodeFor(v), 10);
+  assert.equal(v.owner, "Blake Broker");
+  assert.deepEqual(v.citations, ["003000000000001AAA"]);
+  assert.match(v.summary, /Blake Broker/);
+  assert.equal(v.facts?.matchObject, "people");
+  assert.equal(v.facts?.person?.matchedBy, "email");
+  assert.equal(v.facts?.person?.emailOptOut, true);
+  assert.deepEqual(v.facts?.person?.records.map((r) => [r.id, r.recordType, r.owner, r.ownerActive]), [["003000000000001AAA", "Contact", "Blake Broker", true]]);
+});
+
+test("rule: an inactive or placeholder person owner reads ambiguous (exit 20), never clean or prior contact", async () => {
+  for (const over of [
+    { Contact_Owner_Active__c: false },
+    { Owner: { Name: "Blake Broker", IsActive: false } },
+    { Owner: { Name: "Unassigned Example", IsActive: true }, Owner_s_Full_Name__c: "Unassigned Example" },
+    { Owner: null, Owner_s_Full_Name__c: null, OwnerId: null },
+  ]) {
+    const v = await sweepPerson(() => ({ records: [contactRow(over)] }));
+    assert.equal(v.verdict, "ambiguous", JSON.stringify(over));
+    assert.equal(exitCodeFor(v), 20, JSON.stringify(over));
+  }
+});
+
+test("rule: a failed or capped person search is ambiguous (exit 20); a verified miss stays clean (exit 0)", async () => {
+  const failed = await sweepPerson(() => new Response("boom", { status: 500 }));
+  assert.equal(exitCodeFor(failed), 20);
+  assert.equal(failed.facts?.person?.status, "unknown");
+  assert.match(failed.summary, /proves nothing/);
+
+  const clean = await sweepPerson(() => ({ records: [] }));
+  assert.equal(exitCodeFor(clean), 0);
+  assert.equal(clean.facts?.person?.status, "none");
+});
+
+test("rule: a LinkedIn profile target confirmed by slug is prior contact; a name-only hit on the same name stays ambiguous", async () => {
+  const owned = await sweepPerson(
+    () => ({ records: [contactRow({ LinkedIn_Profile__c: "https://www.linkedin.com/in/avery-example" })] }),
+    "https://www.linkedin.com/in/avery-example",
+  );
+  assert.equal(exitCodeFor(owned), 10);
+  assert.equal(owned.facts?.person?.matchedBy, "linkedin");
+  // The profile on the record is someone else's: only the name ties, so ambiguous.
+  const nameOnly = await sweepPerson(
+    () => ({ records: [contactRow({ LinkedIn_Profile__c: "https://www.linkedin.com/in/avery-example-2" })] }),
+    "https://www.linkedin.com/in/avery-example",
+  );
+  assert.equal(exitCodeFor(nameOnly), 20);
+  assert.equal(nameOnly.facts?.matchedBy, "name");
+});

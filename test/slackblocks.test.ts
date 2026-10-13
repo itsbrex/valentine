@@ -433,3 +433,24 @@ test("the person button links their real profile when the CRM has it, a name sea
   // …and either way the company button is the company page from the CRM.
   assert.match(JSON.stringify(without.blocks), /https:\/\/linkedin\.com\/company\/fpba/);
 });
+
+test("person checks: the card shows how the person matched, the owner and the flags; a person ambiguity says why", () => {
+  const person = { status: "matched" as const, keys: ["email" as const], matchedBy: "email" as const, records: [{ id: "003000000000001AAA", name: "Avery Example", url: "https://sf.invalid/Contact/003000000000001AAA", recordType: "Contact", owner: "Blake Broker", ownerActive: true }], emailOptOut: true };
+  const owned: Verdict = {
+    verdict: "prior_contact", summary: "Avery Example: Blake Broker owns the Contact (matched by email) · opted out of email.", owner: "Blake Broker", citations: ["003000000000001AAA"],
+    facts: { matchName: "Avery Example", matchUrl: "https://sf.invalid/Contact/003000000000001AAA", matchObject: "people", domain: "example.invalid", matches: 0, ownerActive: true, people: [], lists: [], notes: [], links: [], person },
+  };
+  const blocks = sweepBlocks("avery@example.invalid", sweep([src("salesforce", owned)]), "p") as any[];
+  assert.ok(fieldsOf(blocks).includes("*Person*\n<https://sf.invalid/Contact/003000000000001AAA|Avery Example> · Contact by email · owner Blake Broker · opted out of email"), fieldsOf(blocks).join("\n"));
+
+  const inactive: Verdict = {
+    verdict: "ambiguous", summary: "Avery Example is a Contact matched by email, owned by Blake Broker, who is inactive.", owner: "Blake Broker", citations: ["003000000000001AAA"],
+    facts: { ...owned.facts!, ownerActive: false, person: { ...person, records: [{ ...person.records[0], ownerActive: false }] } },
+  };
+  const amb = sweepBlocks("avery@example.invalid", sweep([src("salesforce", inactive)]), "p") as any[];
+  assert.match(text(amb[0]), /Needs a look `no active person owner`/);
+  assert.ok(fieldsOf(amb).some((f) => f.startsWith("*Person (SF)*\n")), fieldsOf(amb).join("\n"));
+
+  const unproven: Verdict = { verdict: "ambiguous", summary: "s", citations: [], facts: cleanFacts({ person: { status: "unknown", keys: ["email"], records: [], incomplete: ["capped"] } }) };
+  assert.match(text((sweepBlocks("avery@example.invalid", sweep([src("salesforce", unproven)]), "p") as any[])[0]), /`person check incomplete`/);
+});

@@ -28,7 +28,7 @@
 
 import type { Verdict, RecordLink, BriefFacts, ListMembership, Activity } from "./connectors/types.js";
 import { CRM_LABELS, type SweepResult, type SourceVerdict } from "./sweep.js";
-import { money } from "./brief.js";
+import { money, personLine, personRule } from "./brief.js";
 
 type Block = Record<string, unknown>;
 
@@ -293,7 +293,14 @@ export function targetBlocks(target: string, res: SweepResult, idPrefix: string,
     head += ` · ${crmList(found)}`;
   } else if (ambiguous.length) {
     const tie = ambiguous[0].facts?.matchedBy;
-    const why = tie ? `${tie} match only` : `${ambiguous[0].facts?.matches ?? "several"} matches`;
+    const rule = personRule(ambiguous[0].facts?.person);
+    const why = tie
+      ? `${tie} match only`
+      : rule === "unowned"
+        ? "no active person owner"
+        : rule === "unproven"
+          ? "person check incomplete"
+          : `${ambiguous[0].facts?.matches ?? "several"} matches`;
     head = `${MARK.ambiguous} ${link(domain, `https://${domain}`)}  ·  ${LABEL.ambiguous}${pill(why)} · ${crmList(ambiguous)}`;
   } else {
     head = `${unreachable.length ? MARK.ambiguous : MARK.clean} ${link(domain, /\./.test(domain) ? `https://${domain}` : undefined)}  ·  ${LABEL.clean}`;
@@ -401,6 +408,9 @@ function singleFields(s: SourceVerdict): { label: string; value: string }[] {
       ? { label: "Owner · Most in touch", value: `${ownerValue(s, "claim it")} · ${esc(f.contact)}` }
       : { label: "Owner", value: ownerValue(s, "claim it") },
   );
+  // Next to the owner, so the 10-field cap can never drop a Do Not Call.
+  const person = personCell(f);
+  if (person) out.push({ label: "Person", value: person });
   if (s.lastTouch) {
     const [date, kind] = [s.lastTouch.slice(0, 10), s.lastTouch.match(/\((\w+)\)/)?.[1]];
     out.push({ label: "Last touch", value: `${link(date, f.lastTouchUrl)}${kind ? ` · ${esc(kind)}` : ""}${f.stale ? pill(f.stale) : ""}` });
@@ -418,6 +428,15 @@ function singleFields(s: SourceVerdict): { label: string; value: string }[] {
   return out;
 }
 
+/** The exact person lookup: the record linked, how it matched, its owner and
+ *  the outreach flags (Do Not Call, opted out…), or why a miss proves nothing. */
+function personCell(f?: BriefFacts): string | undefined {
+  const line = personLine(f?.person);
+  if (!line) return undefined;
+  const r = f!.person!.records[0];
+  return r?.url ? `${link(r.name ?? r.recordType ?? "Record", r.url)} · ${esc(line)}` : esc(line);
+}
+
 function pairedFields(found: SourceVerdict[]): { label: string; value: string }[] {
   const [a, b] = found;
   const tag = (s: SourceVerdict) => short(s.crm);
@@ -429,6 +448,10 @@ function pairedFields(found: SourceVerdict[]): { label: string; value: string }[
   for (const s of found)
     if (s.facts!.contact && s.facts!.contact !== s.owner)
       out.push({ label: `Most in touch (${tag(s)})`, value: esc(s.facts!.contact!) });
+  for (const s of found) {
+    const person = personCell(s.facts);
+    if (person) out.push({ label: `Person (${tag(s)})`, value: person });
+  }
   const touch = (s: SourceVerdict) => (s.lastTouch ? link(s.lastTouch.slice(0, 10), s.facts!.lastTouchUrl) + (s.facts!.stale ? pill(s.facts!.stale) : "") : "—");
   out.push({ label: `Last touch (${tag(a)} / ${tag(b)})`, value: `${touch(a)} / ${touch(b)}` });
   for (const s of found) {
@@ -450,6 +473,10 @@ function cleanFields(sources: SourceVerdict[], domain: string): { label: string;
     value: s.unreachable ? "could not be read" : `${s.facts?.matches ?? 0} matching records`,
   }));
   if (/\./.test(domain)) out.push({ label: "Domain", value: link(domain, `https://${domain}`) });
+  for (const s of sources) {
+    const person = personCell(s.facts);
+    if (person) out.push({ label: `Person (${short(s.crm)})`, value: person });
+  }
   return out;
 }
 
