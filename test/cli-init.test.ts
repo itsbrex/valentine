@@ -18,14 +18,16 @@ test("init --provider onnx writes provider, default model, and dtype", () => {
       "--provider", "onnx",
       "--onnx-dtype", "q4f16",
       "--crm", "attio",
-      "--crm-key", "test-key-0123456789",
+      "--crm-key", "ignored-flag-key-0123",
     ],
-    { env: { ...process.env, HOME: home }, stdio: "pipe" },
+    { env: { ...process.env, HOME: home, ATTIO_API_KEY: "env-key-0123456789" }, stdio: "pipe" },
   );
   const cfg = JSON.parse(readFileSync(join(home, ".valentine", "config.json"), "utf8"));
   assert.equal(cfg.provider, "onnx");
   assert.equal(cfg.model, "LiquidAI/LFM2.5-2.6B-ONNX");
   assert.equal(cfg.onnxDtype, "q4f16");
+  assert.equal("attioKey" in cfg, false, "init must not write the Attio key");
+  assert.doesNotMatch(JSON.stringify(cfg), /key-0123/);
 });
 
 test("init --provider onnx rejects a bad dtype", () => {
@@ -34,8 +36,8 @@ test("init --provider onnx rejects a bad dtype", () => {
     execFileSync(
       "npx",
       ["tsx", "src/cli.ts", "init", "--provider", "onnx", "--onnx-dtype", "q2",
-       "--crm", "attio", "--crm-key", "test-key-0123456789"],
-      { env: { ...process.env, HOME: home }, stdio: "pipe" },
+       "--crm", "attio"],
+      { env: { ...process.env, HOME: home, ATTIO_API_KEY: "env-key-0123456789" }, stdio: "pipe" },
     ),
   );
 });

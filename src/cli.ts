@@ -69,6 +69,10 @@ async function ask<T>(v: Promise<T | symbol>): Promise<T> {
 // Non-interactive setup, for agents and scripts. Reads flags first, then falls
 // back to the env vars loadConfig() already understands. Writes config.json and
 // validates that the two required keys are present — no prompts, ever.
+const ATTIO_ENV_NOTE =
+  "valentine no longer stores the Attio key. Supply ATTIO_API_KEY via 1Password, e.g.\n" +
+  "  op run --env-file=<(echo 'ATTIO_API_KEY=op://Private/Attio/credential') -- valentine <command>";
+
 function runInitHeadless(cfg: Config, args: string[]): void {
   const crm = (getFlag(args, "crm") as Config["crm"]) || cfg.crm;
   if (crm !== "attio" && crm !== "affinity" && crm !== "salesforce")
@@ -88,7 +92,7 @@ function runInitHeadless(cfg: Config, args: string[]): void {
   if (key) {
     if (cfg.crm === "affinity") cfg.affinityKey = key;
     else if (cfg.crm === "salesforce") cfg.salesforceKey = key;
-    else cfg.attioKey = key;
+    else console.error(ATTIO_ENV_NOTE);
   }
   cfg.salesforceInstanceUrl = getFlag(args, "instance-url") ?? cfg.salesforceInstanceUrl;
   cfg.salesforceSidCommand = getFlag(args, "sid-command") ?? cfg.salesforceSidCommand;
@@ -125,7 +129,7 @@ function runInitHeadless(cfg: Config, args: string[]): void {
   if (missing.length)
     bail(
       `Missing credentials for: ${missing.join(", ")}. Pass --crm-key / set the VALENTINE_*_KEY ` +
-        "env vars (Salesforce: --instance-url plus a key or --sid-command).",
+        "env vars, or ATTIO_API_KEY for Attio (Salesforce: --instance-url plus a key or --sid-command).",
     );
   if (provider === "anthropic" && !cfg.anthropicKey)
     bail("No Anthropic key. Pass --anthropic-key or set ANTHROPIC_API_KEY.");
@@ -203,6 +207,8 @@ async function runInit(cfg: Config, args: string[] = []): Promise<void> {
         }),
       );
     }
+  } else if (cfg.crm === "attio") {
+    p.note(ATTIO_ENV_NOTE, "Attio key");
   } else {
     const key = await ask(
       p.password({
@@ -210,18 +216,21 @@ async function runInit(cfg: Config, args: string[] = []): Promise<void> {
         validate: (v) => (v.length < 10 ? "That doesn't look like a key" : undefined),
       }),
     );
-    if (cfg.crm === "affinity") cfg.affinityKey = key;
-    else cfg.attioKey = key;
+    cfg.affinityKey = key;
   }
 
-  const s = p.spinner();
-  s.start(`Connecting to ${crmLabel}`);
-  try {
-    const who = await makeConnector(cfg).whoami();
-    s.stop(pc.green(`Connected to "${who.workspace}"`));
-  } catch (e: any) {
-    s.stop(pc.red("Connection failed"));
-    bail(e.message);
+  if (cfg.crm === "attio" && !cfg.attioKey) {
+    p.log.warn("ATTIO_API_KEY isn't set in this shell, so the Attio connection test is skipped.");
+  } else {
+    const s = p.spinner();
+    s.start(`Connecting to ${crmLabel}`);
+    try {
+      const who = await makeConnector(cfg).whoami();
+      s.stop(pc.green(`Connected to "${who.workspace}"`));
+    } catch (e: any) {
+      s.stop(pc.red("Connection failed"));
+      bail(e.message);
+    }
   }
 
   // Optional extra CRMs — e.g. company Salesforce primary with personal Attio

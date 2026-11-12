@@ -208,10 +208,26 @@ prune it there.
 
 ## Your keys, your data
 
-Runs with your CRM token, on your machine. Nothing leaves the fund. Keys are
-stored locally at `~/.valentine/config.json` (or via env: `VALENTINE_ATTIO_KEY`,
+Runs with your CRM token, on your machine. Nothing leaves the fund.
+
+**Attio: `ATTIO_API_KEY` from the environment is the supported source** and wins
+over everything else. Keep the token in 1Password and inject it per command with
+`op run` (replace the item reference with your own):
+
+```bash
+op run --env-file=<(echo 'ATTIO_API_KEY=op://Private/Attio/credential') -- valentine watch --once
+```
+
+`attioKey` in `~/.valentine/config.json` is deprecated: it still works as a
+fallback but prints a warning to stderr, and `valentine init` no longer writes it.
+Move the token to 1Password, then delete `attioKey` from that file.
+
+Other keys are stored locally at `~/.valentine/config.json` (or via env:
 `VALENTINE_AFFINITY_KEY`, `VALENTINE_SALESFORCE_KEY` +
 `VALENTINE_SALESFORCE_INSTANCE_URL`, `ANTHROPIC_API_KEY`).
+
+`VALENTINE_DIR` (default: the repo checkout) is the root for repo-derived paths
+such as `review-local/`.
 
 Prefer a local model — and no Anthropic key at all? Two ways, both defaulting
 to [LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B), a free
