@@ -5,7 +5,7 @@
 #   scripts/install-launchd.sh [macos|fullscreen|stdout|slack]   # default macos
 #   scripts/install-launchd.sh --uninstall
 #
-# Logs: ~/.valentine/watch.log · Status: launchctl print gui/$UID/com.valentine.watch
+# Logs: ~/.valentine/watch-YYYY-MM-DD.log (14 days, 0600; written by the wrapper) · Status: launchctl print gui/$UID/com.valentine.watch
 # First run may show a macOS Calendars permission prompt — click Allow.
 set -euo pipefail
 
@@ -52,4 +52,4 @@ PLIST_EOF
 
 launchctl bootout "gui/$UID_N" "$PLIST" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_N" "$PLIST"
-echo "loaded: $LABEL — every 5 min · --notify $CHANNEL · log: ~/.valentine/watch.log"
+echo "loaded: $LABEL — every 5 min · --notify $CHANNEL · log: ~/.valentine/watch-$(date +%F).log"

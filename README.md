@@ -172,7 +172,8 @@ ingress:
 
 **3. Install both agents** — `com.valentine.slack` and
 `com.valentine.cloudflared`, `KeepAlive` + `RunAtLoad`, logging to
-`~/.valentine/slack.log` and `~/.valentine/cloudflared.log`:
+`~/.valentine/slack-YYYY-MM-DD.log` (daily, 14 days kept, 0600, rotated by
+`scripts/daily-log.sh`) and `~/.valentine/cloudflared.log`:
 
 ```bash
 scripts/install-slack-launchd.sh            # or: … 8080  to use another port
@@ -194,8 +195,16 @@ URL* and **Interactivity & Shortcuts → Request URL** — one server answers bo
 
 ```bash
 launchctl print gui/$UID/com.valentine.slack | head    # status
-tail -f ~/.valentine/slack.log ~/.valentine/cloudflared.log
+tail -f ~/.valentine/slack-$(date +%F).log ~/.valentine/cloudflared.log
 ```
+
+### Log rotation
+
+The launchd wrappers write `~/.valentine/watch-YYYY-MM-DD.log` and
+`~/.valentine/slack-YYYY-MM-DD.log` (mode 0600), and move files older than 14
+days (`VALENTINE_LOG_DAYS`) to the Trash. `~/.valentine/popclip.log` is written
+by the PopClip extension, which lives in another repo and is not rotated here;
+prune it there.
 
 ## Your keys, your data
 

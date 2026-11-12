@@ -9,6 +9,11 @@ set -euo pipefail
 cd "$(cd "$(dirname "$0")/.." && pwd)"
 export PATH="$HOME/.local/share/mise/shims:/opt/homebrew/bin:/usr/local/bin:$PATH"
 
+# Daily log ~/.valentine/slack-YYYY-MM-DD.log, 14 days kept (scripts/daily-log.sh).
+# shellcheck disable=SC1091
+. "$(dirname "$0")/daily-log.sh"
+daily_log slack
+
 if [ -f .env ]; then
   set -a
   # shellcheck disable=SC1091

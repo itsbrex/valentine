@@ -9,7 +9,8 @@
 #   scripts/install-slack-launchd.sh --print [port]  # show the plists, install nothing
 #   scripts/install-slack-launchd.sh --uninstall
 #
-# Logs: ~/.valentine/slack.log · ~/.valentine/cloudflared.log
+# Logs: ~/.valentine/slack-YYYY-MM-DD.log (14 days, 0600; written by the wrapper)
+#       ~/.valentine/cloudflared.log (cloudflared writes it directly; not rotated)
 # Status: launchctl print gui/$UID/com.valentine.slack
 #
 # Create the tunnel once before installing (see README § "Always-on: the Slack
@@ -136,6 +137,6 @@ launchctl bootout "gui/$UID_N" "$TUNNEL_PLIST" 2>/dev/null || true
 launchctl bootstrap "gui/$UID_N" "$PLIST"
 launchctl bootstrap "gui/$UID_N" "$TUNNEL_PLIST"
 
-echo "loaded: $LABEL — :$PORT · log: ~/.valentine/slack.log"
+echo "loaded: $LABEL — :$PORT · log: ~/.valentine/slack-$(date +%F).log"
 echo "loaded: $TUNNEL_LABEL — tunnel \"$TUNNEL_NAME\" · log: ~/.valentine/cloudflared.log"
 echo "Slack app → Request URL + Interactivity Request URL: https://<your hostname>/ (any path; the server answers every POST)"
