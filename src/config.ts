@@ -1,5 +1,6 @@
 // Per-user config at ~/.valentine/config.json. Secrets may also come from env
-// (VALENTINE_ATTIO_KEY, VALENTINE_ATTIO_WRITE_KEY, VALENTINE_AFFINITY_KEY,
+// (ATTIO_API_KEY — the supported Attio source, wins over config.json's
+// deprecated attioKey; supply it with `op run`; VALENTINE_ATTIO_KEY, VALENTINE_ATTIO_WRITE_KEY, VALENTINE_AFFINITY_KEY,
 // VALENTINE_SALESFORCE_KEY + VALENTINE_SALESFORCE_INSTANCE_URL, ANTHROPIC_API_KEY,
 // OLLAMA_HOST, VALENTINE_SLACK_SIGNING_SECRET). VALENTINE_MODEL overrides the
 // model; VALENTINE_WRITES=1 switches the opt-in Slack write-through on.
@@ -7,11 +8,27 @@
 // kept at 0600 inside a 0700 directory — it holds live credentials.
 
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve, dirname } from "node:path";
+import { fileURLToPath } from "node:url";
 import { mkdirSync, readFileSync, writeFileSync, existsSync, chmodSync } from "node:fs";
 
 const DIR = join(homedir(), ".valentine");
 const FILE = join(DIR, "config.json");
+
+/** Repo checkout directory (src/ or dist/ sits one level below it). */
+const CHECKOUT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+
+/** Root for paths valentine derives from the repo (review-local/ …).
+ *  VALENTINE_DIR wins; default is this checkout. */
+export function valentineDir(env: NodeJS.ProcessEnv = process.env): string {
+  const v = env.VALENTINE_DIR?.trim();
+  return v ? resolve(v) : CHECKOUT_DIR;
+}
+
+/** Gitignored local review exports: $VALENTINE_DIR/review-local. */
+export function reviewLocalDir(env: NodeJS.ProcessEnv = process.env): string {
+  return join(valentineDir(env), "review-local");
+}
 
 export type CrmId = "attio" | "affinity" | "salesforce";
 export const CRM_IDS: readonly CrmId[] = ["attio", "affinity", "salesforce"];
@@ -92,6 +109,7 @@ export function loadConfig(): Config {
     authMethod: "api_key",
   };
   if (existsSync(FILE)) Object.assign(base, JSON.parse(readFileSync(FILE, "utf8")));
+  const fileHadAttioKey = typeof base.attioKey === "string" && base.attioKey !== "";
 
   const fromEnv: Partial<Record<keyof Config, string>> = {};
   const fill = (key: keyof Config, value: string | undefined) => {
@@ -100,6 +118,16 @@ export function loadConfig(): Config {
       fromEnv[key] = value;
     }
   };
+  // ATTIO_API_KEY (e.g. injected by `op run`) wins over config.json's attioKey.
+  const attioEnv = process.env.ATTIO_API_KEY?.trim();
+  if (attioEnv) {
+    base.attioKey = attioEnv;
+    fromEnv.attioKey = attioEnv;
+  } else if (fileHadAttioKey) {
+    process.stderr.write(
+      "valentine: attioKey in ~/.valentine/config.json is deprecated; set ATTIO_API_KEY (see README: op run).\n",
+    );
+  }
   fill("attioKey", process.env.VALENTINE_ATTIO_KEY);
   fill("attioWriteKey", process.env.VALENTINE_ATTIO_WRITE_KEY);
   fill("attioOwnerName", process.env.VALENTINE_ATTIO_OWNER_NAME);

@@ -14,14 +14,14 @@ import { mkdir, readFile, readdir, rename, stat, writeFile } from "node:fs/promi
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { basename, dirname, join } from "node:path";
-import { loadConfig, activeCrms } from "../src/config.js";
+import { loadConfig, activeCrms, reviewLocalDir } from "../src/config.js";
 import { SalesforceSession } from "../src/connectors/salesforce.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const PAGE = join(HERE, "crm-playground.html");
 // Local review exports (gitignored). Served read-only from this one folder, by
 // basename only — reviewCsvName() blocks any path separator or traversal.
-const REVIEW = join(HERE, "..", "review-local");
+const REVIEW = reviewLocalDir();
 /** A plain .csv basename in REVIEW, or null. Spaces and parentheses are fine
  *  ("Attio export (1).csv"); separators, NULs and dotfiles are not. */
 function reviewCsvName(name: string): string | null {
