@@ -229,16 +229,19 @@ Other keys are stored locally at `~/.valentine/config.json` (or via env:
 `VALENTINE_DIR` (default: the repo checkout) is the root for repo-derived paths
 such as `review-local/`.
 
-Prefer a local model — and no Anthropic key at all? Two ways, both defaulting
-to [LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B), a free
-open-weights 2.6B model with best-in-class tool calling. Because the default
+Prefer a local model — and no Anthropic key at all? Two ways. Ollama defaults
+to [LFM3-1.7B](https://ollama.com/library/lfm3) (`lfm3:1.7b-qad-q4_0`, ~1 GB);
+the in-process ONNX path still defaults to
+[LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B). Because the default
 sweep asks the model for one sentence and nothing else, smaller Liquid models
 work too — measured on the brief task with `node scripts/bench-models.mjs`
 (M1 Max, one CRM):
 
 | Ollama model | per call | size | notes |
 |---|---|---|---|
-| `hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M` (default) | ~1–2 s | 1.7 GB | best writing |
+| `lfm3:1.7b-qad-q4_0` (default) | ~0.7 s | 1.0 GB | fast pick from the 2026-11-17 local-model eval; 3/4 on the bench (one template fallback) |
+| `qwen3.5:4b` | ~1.5 s | 3.4 GB | quality pick elsewhere; 3/4 on this bench, thinking sent off |
+| `hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M` | ~1–2 s | 1.7 GB | previous default; best writing (4/4), legacy generation |
 | `hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` | ~1 s | 5.2 GB | MoE (1B active); most faithful to the facts, drier prose |
 | `hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q8_0` | ~0.5 s | 1.2 GB | reads fine, no `<think>` phase |
 | `hf.co/LiquidAI/LFM2.5-350M-GGUF:Q8_0` | ~0.25 s | 380 MB | terse |
@@ -255,9 +258,9 @@ The verdict, owner, last touch, stage and links come from the CRM either way.
 The model stays resident between sweeps (`VALENTINE_OLLAMA_KEEP_ALIVE`, default
 24h) so a pre-meeting heads-up never waits on a load.
 
-- **Ollama** (recommended) — `ollama pull hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M`
-  (~1.7 GB), then pick the Ollama provider in `valentine init`. Needs Ollama
-  ≥0.14 — older builds reject tool calling for this model.
+- **Ollama** (recommended) — `ollama pull lfm3:1.7b-qad-q4_0`
+  (~1 GB), then pick the Ollama provider in `valentine init`. Needs Ollama
+  ≥0.40.13 for LFM3 (LFM2.5 needs ≥0.14).
 - **In-process ONNX** — no server at all. Install the runtime next to valentine
   (`npm i -g @huggingface/transformers` if valentine is global, otherwise
   `npm i @huggingface/transformers` in your project), then pick the ONNX

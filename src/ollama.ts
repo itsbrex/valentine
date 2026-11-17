@@ -91,6 +91,9 @@ export class OllamaClient implements ModelClient {
       for (let attempt = 0; ; attempt++) {
         const data = await this.chat({
           model: req.model,
+          // Hybrid models (qwen3.5, LFM3) think by default; the agent loop wants
+          // answers, not reasoning. A no-op for models without thinking.
+          think: false,
           options: { num_predict: req.max_tokens, num_ctx: NUM_CTX },
           tools: (req.tools as any[]).map((t) => ({
             type: "function",
@@ -118,7 +121,9 @@ export class OllamaClient implements ModelClient {
     const data = await this.chat({
       model: req.model,
       options: { num_predict: req.max_tokens, num_ctx: NUM_CTX, temperature: 0 },
-      ...(prefill ? {} : { format: req.schema }),
+      // Grammar path: also turn thinking off, or hybrid models (qwen3.5, LFM3)
+      // spend the token budget reasoning before the JSON.
+      ...(prefill ? {} : { format: req.schema, think: false }),
       messages,
     });
     lastUsage.set(req.model, {

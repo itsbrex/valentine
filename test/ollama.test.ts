@@ -181,13 +181,14 @@ test("structured: a model that answers directly gets the format grammar, no pref
   await withRoutes(
     {
       "/api/show": () => ({ template: "plain" }),
-      "/api/chat": (body) => (body.think === false ? { message: { content: "OK" } } : { message: { content: '{"summary":"direct"}' } }),
+      "/api/chat": (body) => (body.format ? { message: { content: '{"summary":"direct"}' } } : { message: { content: "OK" } }),
     },
     async (log) => {
       const out = await new OllamaClient("http://localhost:11434").structured!(sreq);
       assert.deepEqual(out, { summary: "direct" });
       const real = log.filter((l) => l.url.endsWith("/api/chat")).at(-1)!.body;
       assert.deepEqual(real.format, { type: "object" });
+      assert.equal(real.think, false, "grammar path turns thinking off");
       assert.equal(real.messages.at(-1).role, "user");
     },
   );

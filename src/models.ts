@@ -51,16 +51,19 @@ export const MODELS: ModelOption[] = [
 ];
 
 export const DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434";
-/** LFM2.5-2.6B: free, open-weights, best-in-class tool calling at 2.6B.
- *  One-time setup: `ollama pull hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M`.
- *  Any other tool-calling model works too (llama3.1, qwen2.5…). */
-export const DEFAULT_OLLAMA_MODEL = "hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M";
+/** LFM3-1.7B (QAD Q4_0): the fast pick from ~/github/local-model-evals
+ *  (2026-11-17) – ~1 GB, think off, temp 0.1 / top_k 50 / repeat 1.1 baked
+ *  into the Ollama tag. One-time setup: `ollama pull lfm3:1.7b-qad-q4_0`.
+ *  `qwen3.5:4b` is the quality pick. Any other tool-calling model works too. */
+export const DEFAULT_OLLAMA_MODEL = "lfm3:1.7b-qad-q4_0";
 /** Local models measured on the brief task (scripts/bench-models.mjs, M1 Max):
  *  the 2.6B writes the best line at ~1–2 s per CRM; the 1.2B Instruct answers
  *  in ~0.5 s and reads fine; the 350M is ~0.25 s but terse. The verdict itself
  *  never depends on the model — only the sentence does. */
 export const OLLAMA_MODELS: ModelOption[] = [
-  { id: DEFAULT_OLLAMA_MODEL, label: "LFM2.5-2.6B Q4_K_M — best writing, ~1–2 s (recommended)" },
+  { id: DEFAULT_OLLAMA_MODEL, label: "LFM3-1.7B QAD Q4_0 — fast pick, ~1 GB (recommended)" },
+  { id: "qwen3.5:4b", label: "Qwen3.5 4B — quality pick, slower, 3.4 GB" },
+  { id: "hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M", label: "LFM2.5-2.6B Q4_K_M — legacy, ~1–2 s" },
   { id: "hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M", label: "LFM2.5-8B-A1B Q4_K_M — MoE, most faithful, ~1 s, 5.2 GB" },
   { id: "hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q8_0", label: "LFM2.5-1.2B Instruct Q8 — ~0.5 s, 1.2 GB" },
   { id: "hf.co/LiquidAI/LFM2.5-350M-GGUF:Q8_0", label: "LFM2.5-350M Q8 — ~0.25 s, 380 MB, terse" },
@@ -79,7 +82,7 @@ export interface ProviderOption {
 }
 export const PROVIDERS: ProviderOption[] = [
   { id: "anthropic", label: "Anthropic API", enabled: true },
-  { id: "ollama", label: "Local / Ollama (LFM2.5 default)", enabled: true },
+  { id: "ollama", label: "Local / Ollama (LFM3 default)", enabled: true },
   { id: "onnx", label: "Local / ONNX — LFM2.5 in-process, no server", enabled: true },
   { id: "bedrock", label: "AWS Bedrock", enabled: false },
 ];

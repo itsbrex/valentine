@@ -17,7 +17,7 @@ import { BRIEF_SYSTEM, BRIEF_SCHEMA, briefUserPrompt, acceptSummary } from "../d
 const host = process.env.OLLAMA_HOST ?? "http://127.0.0.1:11434";
 const models = process.argv.slice(2).length
   ? process.argv.slice(2)
-  : ["hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M", "lfm2.5-1.2b-instruct:q8", "lfm2.5-350m:q8"];
+  : ["lfm3:1.7b-qad-q4_0", "qwen3.5:4b", "hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M"];
 
 // Judged shapes as brief.ts builds them — lifted from real (anonymized-enough) sweeps.
 const facts = (over) => ({ matches: 1, people: [], lists: [], notes: [], links: [], ...over });
