@@ -8,11 +8,12 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OnnxClient } from "../src/onnx.js";
 
-function fakeTransformers(reply: string, opensThink = false) {
+function fakeTransformers(reply: string, opensThink = false, ignoreThinkingFlag = false) {
   const seen = {
     chats: [] as { chat: unknown[]; opts: Record<string, unknown> }[],
     genOpts: [] as Record<string, unknown>[],
     loads: 0,
+    loadOpts: [] as Record<string, unknown>[],
   };
   const tensor = (dims: number[]): { dims: number[]; slice: () => unknown } => ({
     dims,
@@ -21,7 +22,7 @@ function fakeTransformers(reply: string, opensThink = false) {
   const tokenizer = {
     apply_chat_template: (chat: unknown[], opts: Record<string, unknown>) => {
       // tokenize:false is the probe that detects a think-opening template.
-      if (opts.tokenize === false) return opensThink ? "…<|im_start|>assistant\n<think>" : "…";
+      if (opts.tokenize === false) return opensThink && (ignoreThinkingFlag || opts.enable_thinking !== false) ? "…<|im_start|>assistant\n<think>" : "…";
       seen.chats.push({ chat, opts });
       return { input_ids: tensor([1, 7]), attention_mask: tensor([1, 7]) };
     },
@@ -35,18 +36,25 @@ function fakeTransformers(reply: string, opensThink = false) {
   };
   const tf = {
     AutoTokenizer: {
-      from_pretrained: async () => {
+      from_pretrained: async (_id: string, opts?: Record<string, unknown>) => {
         seen.loads++;
+        seen.loadOpts.push(opts ?? {});
         return tokenizer;
       },
     },
-    AutoModelForCausalLM: { from_pretrained: async () => model },
+    AutoModelForCausalLM: {
+      from_pretrained: async (_id: string, opts?: Record<string, unknown>) => {
+        seen.loadOpts.push(opts ?? {});
+        return model;
+      },
+    },
+    Tensor: class {},
   };
   return { seen, loader: async () => tf };
 }
 
 const baseReq = {
-  model: "LiquidAI/LFM2.5-2.6B-ONNX",
+  model: "LiquidAI/LFM3-1.7B-ONNX",
   max_tokens: 300,
   system: "sys",
   tools: [
@@ -72,8 +80,13 @@ test("parses think + marker output into text and tool_use blocks", async () => {
   const { chat, opts } = seen.chats[0];
   assert.deepEqual((chat as { role: string }[]).map((m) => m.role), ["system", "user"]);
   assert.equal(opts.add_generation_prompt, true);
+  assert.equal(opts.enable_thinking, false);
   assert.equal((opts.tools as unknown[]).length, 1);
   assert.equal(seen.genOpts[0].max_new_tokens, 300);
+  assert.equal(seen.genOpts[0].temperature, 0.1);
+  assert.equal(seen.genOpts[0].top_k, 50);
+  assert.equal(seen.genOpts[0].repetition_penalty, 1.1);
+  assert.equal(seen.loadOpts[0].revision, "57c125dfa29f2d39157e280b1d1f7480b8736d8d");
 });
 
 test("history round-trip: tool_use re-rendered as markers, results as tool role", async () => {
@@ -117,13 +130,14 @@ test("think-opening template: reasoning before </think> is not the answer", asyn
   const { loader } = fakeTransformers(
     "The user wants acme.com. I should search.</think>Nothing on file.<|im_end|>",
     true,
+    true,
   );
   const { content } = await new OnnxClient("q4", loader).messages.create(baseReq);
   assert.equal((content[0] as { text: string }).text, "Nothing on file.");
 });
 
 test("think-opening template: truncated reasoning yields no answer, not leaked reasoning", async () => {
-  const { loader } = fakeTransformers("I should check whether hut8.com... Wait, I need to", true);
+  const { loader } = fakeTransformers("I should check whether hut8.com... Wait, I need to", true, true);
   const { content } = await new OnnxClient("q4", loader).messages.create(baseReq);
   assert.deepEqual(content, []);
 });
@@ -137,13 +151,10 @@ test("tool calls survive even when wrapped in an unclosed think block", async ()
   assert.deepEqual(content.map((b: { type: string }) => b.type), ["tool_use"]);
 });
 
-test("think headroom is added on top of the caller's answer budget", async () => {
+test("thinking off: default LFM3 path gets no think headroom", async () => {
   const { seen, loader } = fakeTransformers("ok</think>done", true);
   await new OnnxClient("q4", loader).messages.create(baseReq);
-  assert.ok(
-    (seen.genOpts[0].max_new_tokens as number) > baseReq.max_tokens,
-    "reasoning models need budget beyond the answer allowance",
-  );
+  assert.equal(seen.genOpts[0].max_new_tokens, baseReq.max_tokens);
 });
 
 test("non-reasoning template gets no headroom and no think fixup", async () => {

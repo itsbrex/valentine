@@ -24,7 +24,7 @@ test("init --provider onnx writes provider, default model, and dtype", () => {
   );
   const cfg = JSON.parse(readFileSync(join(home, ".valentine", "config.json"), "utf8"));
   assert.equal(cfg.provider, "onnx");
-  assert.equal(cfg.model, "LiquidAI/LFM2.5-2.6B-ONNX");
+  assert.equal(cfg.model, "LiquidAI/LFM3-1.7B-ONNX");
   assert.equal(cfg.onnxDtype, "q4f16");
   assert.equal("attioKey" in cfg, false, "init must not write the Attio key");
   assert.doesNotMatch(JSON.stringify(cfg), /key-0123/);

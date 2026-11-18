@@ -231,28 +231,16 @@ such as `review-local/`.
 
 Prefer a local model — and no Anthropic key at all? Two ways. Ollama defaults
 to [LFM3-1.7B](https://ollama.com/library/lfm3) (`lfm3:1.7b-qad-q4_0`, ~1 GB);
-the in-process ONNX path still defaults to
-[LFM2.5-2.6B](https://huggingface.co/LiquidAI/LFM2.5-2.6B). Because the default
-sweep asks the model for one sentence and nothing else, smaller Liquid models
-work too — measured on the brief task with `node scripts/bench-models.mjs`
-(M1 Max, one CRM):
+the in-process ONNX path defaults to
+[LFM3-1.7B-ONNX](https://huggingface.co/LiquidAI/LFM3-1.7B-ONNX) at the pinned
+revision, q4f16 (~1.4 GB), thinking off, and 0.1 / 50 / 1.1 sampling. Because
+the default sweep asks the model for one sentence and nothing else, measured
+on the brief task with `node scripts/bench-models.mjs` (M1 Max, one CRM):
 
 | Ollama model | per call | size | notes |
 |---|---|---|---|
 | `lfm3:1.7b-qad-q4_0` (default) | ~0.7 s | 1.0 GB | fast pick from the 2026-11-17 local-model eval; 3/4 on the bench (one template fallback) |
 | `qwen3.5:4b` | ~1.5 s | 3.4 GB | quality pick elsewhere; 3/4 on this bench, thinking sent off |
-| `hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M` | ~1–2 s | 1.7 GB | previous default; best writing (4/4), legacy generation |
-| `hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M` | ~1 s | 5.2 GB | MoE (1B active); most faithful to the facts, drier prose |
-| `hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q8_0` | ~0.5 s | 1.2 GB | reads fine, no `<think>` phase |
-| `hf.co/LiquidAI/LFM2.5-350M-GGUF:Q8_0` | ~0.25 s | 380 MB | terse |
-
-If `ollama pull hf.co/…` stalls, fetch the GGUF with the Hugging Face CLI and
-register it: `hf download LiquidAI/LFM2.5-8B-A1B-GGUF LFM2.5-8B-A1B-Q4_K_M.gguf
---local-dir ~/models/lfm`, then a one-line Modelfile (`FROM ./LFM2.5-8B-A1B-Q4_K_M.gguf`)
-and `ollama create lfm2.5-8b-a1b:q4 -f Modelfile`. Valentine detects on first
-use whether a model reasons unconditionally (both LFM2.5 sizes do, one by
-template, one by habit) and skips that phase with a prefill — cached in
-`~/.valentine/model-traits.json`.
 
 The verdict, owner, last touch, stage and links come from the CRM either way.
 The model stays resident between sweeps (`VALENTINE_OLLAMA_KEEP_ALIVE`, default
@@ -260,13 +248,15 @@ The model stays resident between sweeps (`VALENTINE_OLLAMA_KEEP_ALIVE`, default
 
 - **Ollama** (recommended) — `ollama pull lfm3:1.7b-qad-q4_0`
   (~1 GB), then pick the Ollama provider in `valentine init`. Needs Ollama
-  ≥0.40.13 for LFM3 (LFM2.5 needs ≥0.14).
+  ≥0.40.13 for LFM3.
 - **In-process ONNX** — no server at all. Install the runtime next to valentine
-  (`npm i -g @huggingface/transformers` if valentine is global, otherwise
-  `npm i @huggingface/transformers` in your project), then pick the ONNX
-  provider in `valentine init`. First run downloads ~1.9 GB to the Hugging Face
-  cache. Simplest to set up, but noticeably slower per step than Ollama, which
-  gets Metal/GPU acceleration — prefer Ollama if you have it.
+  (`npm i -g @huggingface/transformers@4.3.2` if valentine is global, otherwise
+  `npm i @huggingface/transformers@4.3.2` in your project), then pick the ONNX
+  provider in `valentine init`. First run downloads ~1.4 GB (q4f16) of
+  `LiquidAI/LFM3-1.7B-ONNX` at revision `57c125dfa29f2d39157e280b1d1f7480b8736d8d`
+  to the Hugging Face cache. Thinking is off. Simplest to set up, but
+  noticeably slower per step than Ollama, which gets Metal/GPU acceleration —
+  prefer Ollama if you have it.
 
 See [`.env.example`](./.env.example) for the full env-var list.
 

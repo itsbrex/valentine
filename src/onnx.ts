@@ -1,18 +1,28 @@
-// LFM2.5 in-process via ONNX — no server, no API key, nothing leaves the
+// LFM3-1.7B in-process via ONNX — no server, no API key, nothing leaves the
 // machine. Speaks the same tiny ModelClient surface as the Anthropic client.
 // @huggingface/transformers is loaded lazily and is deliberately NOT a
 // package dependency: it drags a ~100 MB onnxruntime binary that only ONNX
-// users need. The model itself (~1.9 GB at q4) downloads to the Hugging Face
-// cache on first run.
+// users need. Install 4.3.2 or later (the first release with LFM3). The
+// model itself (~1.4 GB at q4f16) downloads to the Hugging Face cache on
+// first run, pinned to ONNX_MODEL_REVISION.
 
 import type Anthropic from "@anthropic-ai/sdk";
 import type { ModelClient } from "./models.js";
 import type { OnnxDtype } from "./config.js";
+import { ONNX_MODEL_REVISION } from "./config.js";
 import { stripThink, parseLfmToolCalls } from "./lfm.js";
 
-/** Extra token allowance for a reasoning model's <think> block, on top of the
- *  caller's answer budget. LFM2.5 routinely spends ~500-1000 tokens thinking. */
+/** Extra token allowance if a template still opens <think> despite thinking
+ *  being requested off. LFM3 is run with enable_thinking: false. */
 const THINK_HEADROOM = 2048;
+
+/** LFM3 ONNX graphs require logits_to_keep; Transformers.js only supplies num_logits_to_keep. */
+function supplyLogitsToKeep(model: any, Tensor: any) {
+  if (!Tensor || !model?.sessions?.model?.inputNames?.includes("logits_to_keep")) return;
+  const forward = model.forward.bind(model);
+  const logitsToKeep = new Tensor("int64", [1n], [1]);
+  model.forward = (inputs: Record<string, unknown>) => forward({ ...inputs, logits_to_keep: logitsToKeep });
+}
 
 export class OnnxClient implements ModelClient {
   private toolSeq = 0;
@@ -36,22 +46,22 @@ export class OnnxClient implements ModelClient {
         // valentine itself is global.
         throw new Error(
           "The ONNX provider needs @huggingface/transformers. Install it alongside " +
-            "valentine: `npm i -g @huggingface/transformers` if valentine is installed " +
-            "globally, otherwise `npm i @huggingface/transformers` in this project.",
+            "valentine: `npm i -g @huggingface/transformers@4.3.2` if valentine is installed " +
+            "globally, otherwise `npm i @huggingface/transformers@4.3.2` in this project.",
         );
       }
-      const tokenizer = await tf.AutoTokenizer.from_pretrained(modelId);
-      const model = await tf.AutoModelForCausalLM.from_pretrained(modelId, { dtype: this.dtype });
-      // Reasoning templates (LFM2.5's) end the generation prompt with an open
-      // <think>, so generation starts *inside* the reasoning block and only
-      // ever emits the closing tag. Detect it once; fromOnnx re-attaches the
-      // opener so a truncated think block is dropped instead of leaking out
-      // as the answer.
+      const loadOpts = { revision: ONNX_MODEL_REVISION };
+      const tokenizer = await tf.AutoTokenizer.from_pretrained(modelId, loadOpts);
+      const model = await tf.AutoModelForCausalLM.from_pretrained(modelId, { dtype: this.dtype, ...loadOpts });
+      supplyLogitsToKeep(model, tf.Tensor);
+      // Request thinking off. If the template still opens <think>, detect it
+      // so a truncated think block is dropped instead of leaking as the answer.
       let opensThink = false;
       try {
         const probe: string = tokenizer.apply_chat_template([{ role: "user", content: "hi" }], {
           add_generation_prompt: true,
           tokenize: false,
+          enable_thinking: false,
         });
         opensThink = /<think>\s*$/.test(probe);
       } catch {
@@ -78,15 +88,17 @@ export class OnnxClient implements ModelClient {
         })),
         add_generation_prompt: true,
         return_dict: true,
+        enable_thinking: false,
       });
       const output = await model.generate({
         ...inputs,
-        // max_tokens budgets the answer; a reasoning model spends a separate,
-        // often larger allowance thinking first. Without headroom it runs out
-        // mid-thought and never answers at all.
+        // max_tokens budgets the answer; if the template still opens a think
+        // block, leave headroom so it does not run out mid-thought.
         max_new_tokens: req.max_tokens + (opensThink ? THINK_HEADROOM : 0),
-        do_sample: false,
-        repetition_penalty: 1.05,
+        do_sample: true,
+        temperature: 0.1,
+        top_k: 50,
+        repetition_penalty: 1.1,
       });
       // Decode only the new tokens, keeping special tokens — the tool-call
       // markers ARE special tokens.

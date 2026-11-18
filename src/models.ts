@@ -6,6 +6,7 @@ import { resolveAuth } from "./auth.js";
 import { OllamaClient } from "./ollama.js";
 import { OnnxClient } from "./onnx.js";
 import type { Config, OnnxDtype } from "./config.js";
+export { ONNX_MODEL_REVISION } from "./config.js";
 
 /**
  * The sliver of the Anthropic Messages surface the agent loop actually uses.
@@ -56,24 +57,18 @@ export const DEFAULT_OLLAMA_HOST = "http://127.0.0.1:11434";
  *  into the Ollama tag. One-time setup: `ollama pull lfm3:1.7b-qad-q4_0`.
  *  `qwen3.5:4b` is the quality pick. Any other tool-calling model works too. */
 export const DEFAULT_OLLAMA_MODEL = "lfm3:1.7b-qad-q4_0";
-/** Local models measured on the brief task (scripts/bench-models.mjs, M1 Max):
- *  the 2.6B writes the best line at ~1–2 s per CRM; the 1.2B Instruct answers
- *  in ~0.5 s and reads fine; the 350M is ~0.25 s but terse. The verdict itself
- *  never depends on the model — only the sentence does. */
+/** Local models measured on the brief task (scripts/bench-models.mjs, M1 Max).
+ *  The verdict itself never depends on the model — only the sentence does. */
 export const OLLAMA_MODELS: ModelOption[] = [
   { id: DEFAULT_OLLAMA_MODEL, label: "LFM3-1.7B QAD Q4_0 — fast pick, ~1 GB (recommended)" },
   { id: "qwen3.5:4b", label: "Qwen3.5 4B — quality pick, slower, 3.4 GB" },
-  { id: "hf.co/LiquidAI/LFM2.5-2.6B-GGUF:Q4_K_M", label: "LFM2.5-2.6B Q4_K_M — legacy, ~1–2 s" },
-  { id: "hf.co/LiquidAI/LFM2.5-8B-A1B-GGUF:Q4_K_M", label: "LFM2.5-8B-A1B Q4_K_M — MoE, most faithful, ~1 s, 5.2 GB" },
-  { id: "hf.co/LiquidAI/LFM2.5-1.2B-Instruct-GGUF:Q8_0", label: "LFM2.5-1.2B Instruct Q8 — ~0.5 s, 1.2 GB" },
-  { id: "hf.co/LiquidAI/LFM2.5-350M-GGUF:Q8_0", label: "LFM2.5-350M Q8 — ~0.25 s, 380 MB, terse" },
 ];
 
-/** In-process ONNX build of the same model — zero servers, zero keys.
- *  Needs `npm i -g @huggingface/transformers`; ~1.9 GB download on first run. */
-export const DEFAULT_ONNX_MODEL = "LiquidAI/LFM2.5-2.6B-ONNX";
+/** In-process ONNX build of LFM3-1.7B — zero servers, zero keys.
+ *  Needs `@huggingface/transformers@4.3.2` or later; ~1.4 GB at q4f16 on first run. */
+export const DEFAULT_ONNX_MODEL = "LiquidAI/LFM3-1.7B-ONNX";
 export const ONNX_DTYPES: readonly OnnxDtype[] = ["q4", "q4f16", "fp16", "q8"];
-export const DEFAULT_ONNX_DTYPE: OnnxDtype = "q4";
+export const DEFAULT_ONNX_DTYPE: OnnxDtype = "q4f16";
 
 export interface ProviderOption {
   id: string;
@@ -83,7 +78,7 @@ export interface ProviderOption {
 export const PROVIDERS: ProviderOption[] = [
   { id: "anthropic", label: "Anthropic API", enabled: true },
   { id: "ollama", label: "Local / Ollama (LFM3 default)", enabled: true },
-  { id: "onnx", label: "Local / ONNX — LFM2.5 in-process, no server", enabled: true },
+  { id: "onnx", label: "Local / ONNX — LFM3 in-process, no server", enabled: true },
   { id: "bedrock", label: "AWS Bedrock", enabled: false },
 ];
 

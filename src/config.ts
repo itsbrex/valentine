@@ -33,8 +33,10 @@ export function reviewLocalDir(env: NodeJS.ProcessEnv = process.env): string {
 export type CrmId = "attio" | "affinity" | "salesforce";
 export const CRM_IDS: readonly CrmId[] = ["attio", "affinity", "salesforce"];
 
-/** Quantizations published in LiquidAI/LFM2.5-2.6B-ONNX. */
+/** Quantizations published in LiquidAI/LFM3-1.7B-ONNX (and the earlier LFM2.5 ONNX builds). */
 export type OnnxDtype = "q4" | "q4f16" | "fp16" | "q8";
+/** Pinned Hub revision for LiquidAI/LFM3-1.7B-ONNX. */
+export const ONNX_MODEL_REVISION = "57c125dfa29f2d39157e280b1d1f7480b8736d8d";
 
 export interface Config {
   crm: CrmId;
